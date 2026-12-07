@@ -23,6 +23,7 @@ from agent_config_bridge.platforms import (
         ("win32", Platform.WINDOWS),
         ("cygwin", Platform.WINDOWS),
         ("msys", Platform.WINDOWS),
+        ("darwin", Platform.MACOS),
     ],
 )
 def test_current_platform_recognizes_supported_systems(
@@ -36,11 +37,12 @@ def test_current_platform_recognizes_supported_systems(
     assert current_platform() is expected
 
 
-def test_current_platform_rejects_unsupported_system(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Unsupported operating systems fail instead of masquerading as Linux."""
-    monkeypatch.setattr("agent_config_bridge.platforms.sys.platform", "darwin")
+@pytest.mark.parametrize("sys_platform", ["freebsd14", "openbsd7", "darwin-like"])
+def test_current_platform_rejects_unsupported_system(monkeypatch: pytest.MonkeyPatch, sys_platform: str) -> None:
+    """Unsupported operating systems fail instead of masquerading as Linux or macOS."""
+    monkeypatch.setattr("agent_config_bridge.platforms.sys.platform", sys_platform)
 
-    with pytest.raises(UnsupportedPlatformError, match="darwin"):
+    with pytest.raises(UnsupportedPlatformError, match=sys_platform):
         current_platform()
 
 
@@ -51,6 +53,14 @@ def test_resolve_platform_only_replaces_auto(monkeypatch: pytest.MonkeyPatch) ->
     assert resolve_platform(Platform.AUTO) is Platform.LINUX
     assert resolve_platform(Platform.LINUX) is Platform.LINUX
     assert resolve_platform(Platform.WINDOWS) is Platform.WINDOWS
+    assert resolve_platform(Platform.MACOS) is Platform.MACOS
+
+
+def test_resolve_platform_maps_auto_to_macos_on_darwin(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An ``auto`` target on a Mac host resolves to the macOS target platform."""
+    monkeypatch.setattr("agent_config_bridge.platforms.sys.platform", "darwin")
+
+    assert resolve_platform(Platform.AUTO) is Platform.MACOS
 
 
 @pytest.mark.parametrize(

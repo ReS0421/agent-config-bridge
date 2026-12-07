@@ -438,6 +438,8 @@ def test_discover_catalog_rejects_case_insensitive_name_collision(tmp_path: Path
     if os.name == "nt":
         pytest.skip("Windows collapses case-insensitive names before catalog validation")
     catalog = make_catalog(tmp_path / "catalog", skills=("hello",))
+    if (catalog / "skills/HELLO").exists():
+        pytest.skip("host filesystem is case-insensitive and cannot hold the colliding names")
     duplicate = catalog / "skills/HELLO"
     duplicate.mkdir()
     (duplicate / "SKILL.md").write_text("duplicate", encoding="utf-8")

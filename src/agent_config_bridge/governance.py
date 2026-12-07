@@ -233,7 +233,7 @@ class ResolvedInventory:
 
 
 _TARGET_PRODUCTS = frozenset({"codex", "claude-code"})
-_TARGET_PLATFORMS = frozenset({"linux", "windows"})
+_TARGET_PLATFORMS = frozenset({"linux", "windows", "macos"})
 _TARGET_SURFACES = frozenset({"cli", "desktop"})
 
 

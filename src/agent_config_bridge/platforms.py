@@ -11,6 +11,7 @@ from agent_config_bridge.models import Platform, Product, TargetConfig
 from agent_config_bridge.path_safety import path_comparison_key
 
 __all__ = [
+    "SCHEDULER_PLATFORMS",
     "UnsupportedPlatformError",
     "current_platform",
     "default_config_home",
@@ -19,6 +20,10 @@ __all__ = [
     "resolve_platform",
     "scope_product_home_environment",
 ]
+
+# Target platforms with a host scheduler backend for Schedules. macOS has no
+# launchd backend, so a macOS target cannot select the schedules component.
+SCHEDULER_PLATFORMS = frozenset({Platform.LINUX, Platform.WINDOWS})
 
 
 class UnsupportedPlatformError(RuntimeError):
@@ -29,13 +34,15 @@ def current_platform() -> Platform:
     """Return the supported platform for the current Python runtime.
 
     Raises:
-        UnsupportedPlatformError: If the runtime is neither Linux nor Windows.
+        UnsupportedPlatformError: If the runtime is not Linux, Windows, or macOS.
     """
     platform_name = sys.platform.casefold()
     if platform_name.startswith("linux"):
         return Platform.LINUX
     if platform_name.startswith(("win", "cygwin", "msys")):
         return Platform.WINDOWS
+    if platform_name == "darwin":
+        return Platform.MACOS
     raise UnsupportedPlatformError(f"unsupported host platform: {sys.platform}")
 
 

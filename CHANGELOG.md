@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- macOS targets: `platform = "macos"` is a valid target platform, and
+  `platform = "auto"` resolves to it on a darwin host, which previously stopped
+  with an unsupported-platform error. Product homes are the same as on Linux
+  (`~/.codex`, `~/.claude`, and `~/.agents/skills` for Codex Skills), paths and
+  command previews use POSIX semantics, and `auto` link mode means symlinks as
+  on Linux. Skills and Instructions are the supported components on macOS.
+  Governance `[[targets]]` blocks accept `platform = "macos"`; a catalog must
+  add those blocks before required-mode governance deploys anything to a macOS
+  target.
+- Config validation rejects an enabled macOS target that selects `schedules`,
+  because the Bridge has no launchd backend. Host scheduler registration
+  refuses any platform other than Linux and Windows with the same reason, and
+  `doctor` reports no scheduler executable for a macOS target.
+- A product CLI override (`executable`) on a macOS target must be executable,
+  the same POSIX check that Linux targets have.
+
 ## [0.3.8] - 2026-11-02
 
 ### Added

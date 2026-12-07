@@ -21,7 +21,12 @@ from agent_config_bridge.models import (
     TargetConfig,
 )
 from agent_config_bridge.path_safety import paths_overlap
-from agent_config_bridge.platforms import current_platform, default_config_home, resolve_platform
+from agent_config_bridge.platforms import (
+    SCHEDULER_PLATFORMS,
+    current_platform,
+    default_config_home,
+    resolve_platform,
+)
 
 __all__ = ["ConfigError", "load_config"]
 
@@ -324,9 +329,14 @@ def _validate_target_destinations(targets: tuple[TargetConfig, ...]) -> None:
 
 
 def _validate_schedule_surfaces(targets: tuple[TargetConfig, ...]) -> None:
-    """Require the CLI surface for host-managed recurring executions."""
+    """Require a host scheduler backend and the CLI surface for recurring executions."""
 
     for target in targets:
+        if target.enabled and Component.SCHEDULES in target.components and target.platform not in SCHEDULER_PLATFORMS:
+            raise ConfigError(
+                f"target {target.name!r} selects schedules on a {target.platform.value} target; "
+                "host-managed schedules are supported only on linux and windows targets"
+            )
         if target.enabled and Component.SCHEDULES in target.components and Surface.CLI not in target.surfaces:
             raise ConfigError(
                 f"target {target.name!r} selects schedules but has no cli surface; "

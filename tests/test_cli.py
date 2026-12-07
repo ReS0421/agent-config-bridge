@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import time
 import tomllib
 from dataclasses import replace
@@ -22,7 +23,7 @@ from agent_config_bridge.config import load_config
 from agent_config_bridge.marketplace_registry import MarketplaceRegistryError
 from agent_config_bridge.models import Platform, Product
 from agent_config_bridge.planner import CommandHint, build_plan
-from agent_config_bridge.platforms import current_platform
+from agent_config_bridge.platforms import SCHEDULER_PLATFORMS, current_platform
 from agent_config_bridge.renderer import RenderError
 from agent_config_bridge.retention import (
     CaptureCapability,
@@ -1417,6 +1418,8 @@ def test_register_scheduler_only_does_not_crash_on_governed_hooks(
 
     from types import SimpleNamespace
 
+    if current_platform() not in SCHEDULER_PLATFORMS:
+        pytest.skip(f"host scheduler registration is unavailable on {current_platform().value} hosts")
     make_catalog(tmp_path / "catalog", skills=(), schedules=("daily",))
     config_path = _write_config(tmp_path, components=("schedules",))
     config = load_config(config_path)
@@ -1778,6 +1781,8 @@ def test_state_prune_reports_recovery_pending_without_blocking(
     for path in (run.parent.parent, run.parent, run):
         path.chmod(0o700)
 
+    if sys.platform != "linux":
+        pytest.skip("capture runs are recovered only on Linux hosts")
     plan_code, plan = _prune_json(config_path, capsys)
     apply_code, applied = _prune_json(config_path, capsys, "--yes")
 

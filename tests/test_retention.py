@@ -49,6 +49,11 @@ _HOUR_NS = 3600 * 1_000_000_000
 _TIGHT_CUTOFF = {"now_ns": lambda: time.time_ns() + QUIESCENCE_NS - 300_000_000}
 _LOCK_NAME = ".agentbridge-retention.lock"
 _POSIX_ONLY = pytest.mark.skipif(os.name != "posix", reason="descriptor-relative capture is POSIX-only")
+# Real capture seams (/proc fdinfo and mountinfo, FS_IOC_GETVERSION) and the platform gate in
+# front of recovery exist only on Linux; other POSIX hosts stop at the platform check first.
+_LINUX_CAPTURE_ONLY = pytest.mark.skipif(
+    sys.platform != "linux", reason="generation-bound capture and its recovery run only on Linux hosts"
+)
 
 
 class _Crash(BaseException):
@@ -475,9 +480,11 @@ def test_backup_recorded_with_caches_strictly_remains_valid(tmp_path: Path) -> N
 
 
 def _digest(root: Path):
+    # The digest framing is platform-neutral; only the mount-ID seam reads Linux /proc fdinfo.
+    ops = DEFAULT_CAPTURE_OPS if sys.platform == "linux" else replace(DEFAULT_CAPTURE_OPS, mount_id=lambda _fd: 0)
     descriptor = os.open(root, os.O_RDONLY)
     try:
-        return observe_tree(descriptor, DEFAULT_CAPTURE_OPS)
+        return observe_tree(descriptor, ops)
     finally:
         os.close(descriptor)
 
@@ -552,15 +559,15 @@ def _no_mnt_id(_descriptor: int) -> int:
 @pytest.mark.parametrize(
     ("overrides", "reason"),
     (
-        ({"generation": _enotty}, "ENOTTY"),
-        ({"avoids_symlink_attacks": False}, "symlink-attack"),
-        ({"same_filesystem": lambda _first, _second: False}, "EXDEV"),
+        pytest.param({"generation": _enotty}, "ENOTTY", marks=_LINUX_CAPTURE_ONLY),
+        pytest.param({"avoids_symlink_attacks": False}, "symlink-attack", marks=_LINUX_CAPTURE_ONLY),
+        pytest.param({"same_filesystem": lambda _first, _second: False}, "EXDEV", marks=_LINUX_CAPTURE_ONLY),
         ({"os_name": "nt"}, "native Windows"),
         ({"sys_platform": "darwin"}, "only on Linux"),
-        ({"machine": "amd64"}, "not verified for machine"),
-        ({"mount_id": _no_mnt_id}, "mnt_id"),
-        ({"filesystem_type": lambda _device: "tmpfs"}, "generation allowlist"),
-        ({"filesystem_type": lambda _device: "xfs"}, "generation allowlist"),
+        pytest.param({"machine": "amd64"}, "not verified for machine", marks=_LINUX_CAPTURE_ONLY),
+        pytest.param({"mount_id": _no_mnt_id}, "mnt_id", marks=_LINUX_CAPTURE_ONLY),
+        pytest.param({"filesystem_type": lambda _device: "tmpfs"}, "generation allowlist", marks=_LINUX_CAPTURE_ONLY),
+        pytest.param({"filesystem_type": lambda _device: "xfs"}, "generation allowlist", marks=_LINUX_CAPTURE_ONLY),
     ),
     ids=(
         "ioctl-enotty",
@@ -1507,6 +1514,7 @@ def test_crash_after_the_quarantine_rename_recovers_as_quarantined(tmp_path: Pat
 
 
 @_POSIX_ONLY
+@_LINUX_CAPTURE_ONLY
 def test_empty_quarantine_directory_is_recovery_work_not_a_permanent_blocker(tmp_path: Path) -> None:
     config = _backup_config(tmp_path, limit=1)
     _make_backup(config, 0)
@@ -1656,6 +1664,10 @@ def test_capture_digest_tolerates_a_marker_with_an_oversized_integer(tmp_path: P
 
 
 @_POSIX_ONLY
+@pytest.mark.skipif(
+    sys.platform != "linux",
+    reason="relies on Linux reporting st_nlink == 0 for a removed open directory; macOS APFS reports 2",
+)
 def test_inspection_treats_a_run_removed_after_it_was_opened_as_gone(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

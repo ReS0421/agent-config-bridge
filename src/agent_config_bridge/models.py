@@ -43,6 +43,7 @@ class Platform(StrEnum):
     AUTO = "auto"
     LINUX = "linux"
     WINDOWS = "windows"
+    MACOS = "macos"
 
 
 class LinkMode(StrEnum):
@@ -72,7 +73,7 @@ class RetentionConfig:
 class TargetConfig:
     """Resolved configuration for one product installation target.
 
-    ``platform`` is always an effective Linux or Windows value. The loader
+    ``platform`` is always an effective Linux, Windows, or macOS value. The loader
     resolves a configured ``auto`` value before constructing this model.
     """
 

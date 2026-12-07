@@ -328,7 +328,7 @@ skill_backups = 3
 [[targets]]
 name = "local-codex"
 product = "codex"
-platform = "auto" # auto | linux | windows
+platform = "auto" # auto | linux | windows | macos
 user_home = "~"
 # executable = "/absolute/path/to/codex" # optional product CLI override
 surfaces = ["cli", "desktop"]

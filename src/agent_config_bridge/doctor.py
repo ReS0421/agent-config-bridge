@@ -216,8 +216,8 @@ def run_doctor(config: BridgeConfig, inventory: CatalogInventory, plan: SyncPlan
                     target.name,
                 )
             )
-            if same_platform:
-                scheduler = "crontab" if target.platform is Platform.LINUX else "schtasks.exe"
+            scheduler = {Platform.LINUX: "crontab", Platform.WINDOWS: "schtasks.exe"}.get(target.platform)
+            if same_platform and scheduler is not None:
                 scheduler_path = shutil.which(scheduler)
                 checks.append(
                     DoctorCheck(
