@@ -9,6 +9,7 @@ from pathlib import Path
 
 from agent_config_bridge.catalog import CatalogInventory
 from agent_config_bridge.models import BridgeConfig, Component, Platform, Product, TargetConfig
+from agent_config_bridge.platforms import SCHEDULER_PLATFORMS
 from agent_config_bridge.schedule_store import schedule_set_is_current
 from agent_config_bridge.scheduler_backends import (
     HeartbeatSpec,
@@ -114,7 +115,7 @@ def validate_vendor_executable(target: TargetConfig, executable: Path) -> Path:
         ) from exc
     if not physical_path.is_file():
         raise SchedulerRegistrationError(f"resolved {command} command is not a file: {physical_path}")
-    if target.platform is Platform.LINUX and not os.access(stable_path, os.X_OK):
+    if target.platform is not Platform.WINDOWS and not os.access(stable_path, os.X_OK):
         raise SchedulerRegistrationError(f"resolved {command} command is not executable: {stable_path}")
     if target.platform is Platform.WINDOWS and stable_path.suffix.casefold() not in {".exe", ".com"}:
         raise SchedulerRegistrationError(
@@ -207,8 +208,11 @@ def build_scheduler_registration(
 
     if config.config_path is None or not config.config_path.is_absolute():
         raise SchedulerRegistrationError("host scheduler registration requires an absolute loaded config path")
-    if target.platform not in {Platform.LINUX, Platform.WINDOWS}:
-        raise SchedulerRegistrationError(f"unsupported scheduler platform: {target.platform.value}")
+    if target.platform not in SCHEDULER_PLATFORMS:
+        raise SchedulerRegistrationError(
+            f"unsupported scheduler platform: {target.platform.value}; "
+            "host-managed schedules are supported only on linux and windows targets"
+        )
     selected = Component.SCHEDULES in target.components and bool(inventory.schedules)
     executable_path = executable or (resolve_agentbridge_executable() if selected else Path(sys.executable).resolve())
     vendor_executable_path = vendor_executable or (

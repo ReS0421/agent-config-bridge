@@ -4,6 +4,8 @@ Agent Config Bridge Schedules are version-controlled recurring prompts executed
 by Codex CLI or Claude Code CLI. They use one canonical definition across native
 Windows and Linux while keeping the scheduler, authentication, product home,
 and working tree local to each target.
+macOS targets have no Schedule backend, and config validation rejects an
+enabled macOS target that selects `schedules`.
 
 They are not Codex Desktop scheduled tasks, Claude Desktop scheduled tasks,
 Claude CLI `/loop` entries, or Claude Remote Routines. Bridge Schedules do not

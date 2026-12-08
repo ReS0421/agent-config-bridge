@@ -107,6 +107,45 @@ WSL sessions. The bridge target schema does not encode those Desktop session
 types; selecting the Desktop surface produces a compatibility warning, not a
 capability probe or a way to enable Plugins in an unsupported session.
 
+### macOS targets
+
+A target with `platform = "macos"` (or `platform = "auto"` on a darwin host)
+uses the Linux product homes: `<user_home>/.codex`, `<user_home>/.claude`, and
+`<user_home>/.agents/skills` for Codex Skills. Paths, command previews, and the
+`auto` link mode (symlinks) follow POSIX rules as on Linux. As on Linux, run
+`plan`, `apply`, and `register` on the Mac itself; a Linux or Windows host
+treats a macOS target as another platform and omits its registration commands.
+Because `auto` resolves to the host, a config shared with Linux hosts that
+selects `schedules` for an `auto` target fails validation on a Mac; give the Mac
+its own config with explicit `macos` targets and components.
+
+| Component      | macOS status                                                              |
+| -------------- | ------------------------------------------------------------------------- |
+| `skills`       | Supported; covered by simulated-host plan/apply tests                     |
+| `instructions` | Supported; covered by simulated-host plan/apply tests                     |
+| `schedules`    | Rejected by config validation: there is no launchd backend                |
+| `settings`     | Not rejected; uses the POSIX code path but has no macOS-specific coverage |
+| `plugins`      | Not rejected; uses the POSIX code path but has no macOS-specific coverage |
+| `hooks`        | Not rejected; uses the POSIX code path but has no macOS-specific coverage |
+| `mcp`          | Not rejected; uses the POSIX code path but has no macOS-specific coverage |
+
+The test suite simulates a darwin host on Linux; it does not run on macOS CI.
+`link_mode = "copy"` is the recommended mode for macOS targets until symlink
+mode has been exercised on a real Mac.
+
+macOS target paths compare case-sensitively, as on Linux. APFS volumes are
+case-insensitive by default, so config validation does not detect two macOS
+targets whose `config_home` or Skill roots differ only by letter case. Such a
+pair still cannot overwrite content: on the shared physical directory, each
+target sees the other's files as unmanaged and reports a conflict. Use one
+spelling per home.
+
+Finder can create `.DS_Store` files. One inside a managed Skill copy is content
+drift and makes that Skill a conflict; one inside a catalog Skill directory
+changes that Skill's digest, so the next plan updates every copy of it and
+installs the `.DS_Store` file too. Do not browse managed Skill copies or the
+catalog in Finder, or remove the `.DS_Store` file before planning.
+
 Settings compatibility follows the configured product home, but individual
 keys remain product-defined; the bridge does not assert that every public key is
 consumed by every Desktop surface. Host-managed Schedules require `cli` in the
@@ -123,6 +162,7 @@ entry point is `SKILL.md`, plus optional referenced files.
 | Default `config_home`     | `<user_home>/.codex`               | `<user_home>/.claude`                           |
 | Custom home behavior      | Registration receives `CODEX_HOME` | Custom homes use `CLAUDE_CONFIG_DIR`; the default profile removes inherited overrides |
 | Linux `auto` mode         | Directory symlink                  | Directory symlink                               |
+| macOS `auto` mode         | Directory symlink                  | Directory symlink                               |
 | Windows `auto` mode       | Managed directory copy             | Managed directory copy                          |
 | Product-specific metadata | May be consumed by Codex           | May be consumed by Claude Code                  |
 
@@ -364,6 +404,9 @@ Bridge Schedules are host-managed CLI jobs:
 | Host overlap policy | Cron may start each minute; bridge locks decide claims/runs | Task Scheduler `Parallel`, `PT0S`; bridge locks decide claims/runs |
 | Ownership check | Marker, content digest, target state | Task description digest, task content, target state |
 
+macOS targets have no Schedule backend; config validation rejects an enabled
+macOS target that selects `schedules`.
+
 One heartbeat evaluates every published Schedule for its target. `apply`
 publishes the target snapshot; `register` installs the heartbeat. A target must
 include the `cli` surface. Codex runs `codex exec --ephemeral`; Claude Code runs
@@ -404,15 +447,15 @@ separate targets and heartbeat registrations.
 | --------- | -------------------------------------------------------------------------- | ----------------------------------------------------------- |
 | `copy`    | Managed standalone Skill directory and allowlisted Instruction file copies | Re-apply required; source Skill symlinks are rejected       |
 | `symlink` | Live standalone Skill directory and allowlisted Instruction file symlinks  | Windows privilege/policy and persistent source availability |
-| `auto`    | `copy` for Windows targets; `symlink` for Linux targets                    | A simple platform rule, not product capability detection    |
+| `auto`    | `copy` for Windows targets; `symlink` for Linux and macOS targets          | A simple platform rule, not product capability detection    |
 
 The selected operation appears in `plan`. Windows command previews use
-PowerShell syntax; Linux previews use POSIX syntax. Registration itself must run
+PowerShell syntax; Linux and macOS previews use POSIX syntax. Registration itself must run
 on the configured target platform. When host and target differ, registration
 commands are omitted from the plan. WSL filesystem visibility does not make a
 Windows executable, path, permission model, or command string valid on Linux.
 
-Share the catalog, not `state_dir`. Native Windows, WSL, and Linux need separate
+Share the catalog, not `state_dir`. Native Windows, WSL, Linux, and macOS need separate
 stable operational state directories because ownership identities and local
 marketplace registrations contain host-native physical paths.
 
@@ -490,6 +533,9 @@ reconcile it to empty.
   local-scope entries, and product tuning keys are not managed, and Claude
   registration trusts the product CLI's stored representation, checked after
   each `add-json`.
+- macOS targets support Skills and Instructions only as tested components,
+  have no Schedule backend, and compare paths case-sensitively even on
+  case-insensitive APFS volumes.
 - Host Schedules do not appear in native product scheduler UIs, do not inherit
   conversation context, and do not replay missed minutes.
 - Host scheduler availability, product CLI authentication, and unattended

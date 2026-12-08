@@ -23,6 +23,7 @@ from agent_config_bridge.governance import (
     run_governance,
     serialize_registry,
 )
+from agent_config_bridge.models import Platform
 from tests.conftest import make_catalog, make_config
 
 
@@ -744,6 +745,38 @@ def test_typoed_target_block_is_loud_not_silently_unmatched(tmp_path: Path) -> N
     report = run_governance(discover_catalog(config))
     gov027 = [finding for finding in report.findings if finding.code == "GOV027"]
     assert gov027 and "surfaces=None" in gov027[0].detail
+
+
+def test_macos_target_blocks_are_valid_and_gate_per_platform(tmp_path: Path) -> None:
+    """A macos [[targets]] block is not a GOV027 typo and matches only macOS targets."""
+
+    from agent_config_bridge.governance import resolve_inventory
+
+    catalog = _required_catalog(tmp_path, "mac-only", "linux-only")
+    _write(
+        catalog / "governance" / "mac-only.toml",
+        _required_manifest(
+            "mac-only",
+            targets='[[targets]]\nproduct = "codex"\nplatform = "macos"\nsurfaces = ["cli"]\n',
+        ),
+    )
+    _write(catalog / "governance" / "linux-only.toml", _required_manifest("linux-only"))
+    mac_config = make_config(tmp_path, catalog, platform=Platform.MACOS)
+
+    report = run_governance(discover_catalog(mac_config))
+    assert [finding for finding in report.findings if finding.code == "GOV027"] == []
+
+    mac_names = [
+        skill.name for skill in resolve_inventory(discover_catalog(mac_config)).skills_for_target(mac_config.targets[0])
+    ]
+    linux_config = make_config(tmp_path, catalog, platform=Platform.LINUX)
+    linux_names = [
+        skill.name
+        for skill in resolve_inventory(discover_catalog(linux_config)).skills_for_target(linux_config.targets[0])
+    ]
+
+    assert mac_names == ["mac-only"]
+    assert linux_names == ["linux-only"]
 
 
 def test_target_block_typo_is_only_a_warning_in_audit(tmp_path: Path) -> None:

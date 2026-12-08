@@ -119,9 +119,13 @@ def test_load_config_accepts_settings_and_schedules_components(tmp_path: Path) -
     """The v1 schema can opt into the two additive v0.2 component values."""
 
     config_path = _write_config(tmp_path)
-    text = config_path.read_text(encoding="utf-8").replace(
-        'components = ["skills", "plugins", "hooks"]',
-        'components = ["settings", "schedules"]',
+    text = (
+        config_path.read_text(encoding="utf-8")
+        .replace(
+            'components = ["skills", "plugins", "hooks"]',
+            'components = ["settings", "schedules"]',
+        )
+        .replace('platform = "auto"', 'platform = "linux"')
     )
     config_path.write_text(text, encoding="utf-8")
 
@@ -149,10 +153,70 @@ def test_load_config_requires_cli_surface_for_schedules(tmp_path: Path) -> None:
         config_path.read_text(encoding="utf-8")
         .replace('components = ["skills", "plugins", "hooks"]', 'components = ["schedules"]')
         .replace('surfaces = ["cli", "desktop"]', 'surfaces = ["desktop"]')
+        .replace('platform = "auto"', 'platform = "linux"')
     )
     config_path.write_text(text, encoding="utf-8")
 
     with pytest.raises(ConfigError, match="schedules.*cli surface"):
+        load_config(config_path)
+
+
+def test_load_config_accepts_macos_targets_with_copy_mode(tmp_path: Path) -> None:
+    """A macOS target keeps POSIX product homes and the configured link mode."""
+
+    config_path = _write_config(tmp_path)
+    text = (
+        config_path.read_text(encoding="utf-8")
+        .replace('link_mode = "auto"', 'link_mode = "copy"')
+        .replace('components = ["skills", "plugins", "hooks"]', 'components = ["skills", "instructions"]')
+        .replace('platform = "auto"', 'platform = "macos"')
+    )
+    config_path.write_text(text, encoding="utf-8")
+
+    config = load_config(config_path)
+
+    target = config.targets[0]
+    assert target.platform is Platform.MACOS
+    assert config.link_mode is LinkMode.COPY
+    assert target.components == frozenset({Component.SKILLS, Component.INSTRUCTIONS})
+    assert target.config_home == target.user_home / ".codex"
+
+
+@pytest.mark.parametrize("enabled", ["true", "false"])
+def test_load_config_rejects_schedules_on_enabled_macos_targets(tmp_path: Path, enabled: str) -> None:
+    """macOS has no host scheduler backend, so selecting schedules fails clearly."""
+
+    config_path = _write_config(tmp_path)
+    text = (
+        config_path.read_text(encoding="utf-8")
+        .replace('components = ["skills", "plugins", "hooks"]', 'components = ["skills", "schedules"]')
+        .replace('platform = "auto"', 'platform = "macos"')
+        .replace("enabled = true", f"enabled = {enabled}")
+    )
+    config_path.write_text(text, encoding="utf-8")
+
+    if enabled == "false":
+        assert load_config(config_path).targets[0].platform is Platform.MACOS
+        return
+    with pytest.raises(ConfigError, match="schedules on a macos target.*only on linux and windows"):
+        load_config(config_path)
+
+
+def test_load_config_rejects_schedules_on_auto_target_resolved_on_a_mac(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``auto`` resolves to the host, so a shared Linux config cannot silently drop schedules on a Mac."""
+
+    for module in ("agent_config_bridge.platforms", "agent_config_bridge.config"):
+        monkeypatch.setattr(f"{module}.current_platform", lambda: Platform.MACOS)
+    config_path = _write_config(tmp_path)
+    text = config_path.read_text(encoding="utf-8").replace(
+        'components = ["skills", "plugins", "hooks"]', 'components = ["skills", "schedules"]'
+    )
+    config_path.write_text(text, encoding="utf-8")
+
+    with pytest.raises(ConfigError, match="schedules on a macos target"):
         load_config(config_path)
 
 
@@ -269,7 +333,7 @@ def test_load_config_rejects_invalid_bridge_values(
     "field_line",
     [
         'product = "other"',
-        'platform = "macos"',
+        'platform = "freebsd"',
         'surfaces = ["terminal"]',
         'surfaces = ["cli", "cli"]',
         'enabled = "yes"',
