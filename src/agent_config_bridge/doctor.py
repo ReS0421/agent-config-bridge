@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shutil
+import stat
 import subprocess
 import tomllib
 from dataclasses import dataclass
@@ -196,6 +198,9 @@ def run_doctor(config: BridgeConfig, inventory: CatalogInventory, plan: SyncPlan
                     )
                 )
 
+        if same_platform and target.product is Product.GEMINI:
+            checks.extend(_gemini_host_checks(target))
+
         if same_platform and Component.HOOKS in target.components:
             checks.extend(_hook_feature_checks(target.name, target.product, target.config_home))
 
@@ -251,6 +256,7 @@ def run_doctor(config: BridgeConfig, inventory: CatalogInventory, plan: SyncPlan
                 )
             )
 
+    checks.extend(_gemini_skill_projection_checks(config, inventory))
     checks.extend(_mcp_checks(config, inventory))
     return tuple(checks)
 
@@ -534,6 +540,8 @@ def _marketplace_preflight_relevant(
 ) -> bool:
     """Return whether this target can need bridge marketplace reconciliation."""
 
+    if target.product is Product.GEMINI:
+        return False
     return bool(
         commands
         or (Component.PLUGINS in target.components and inventory.plugins)
@@ -834,6 +842,15 @@ def _skill_discovery_root_redirect_check(target: TargetConfig) -> DoctorCheck | 
 
 
 def _hook_feature_checks(target: str, product: Product, config_home: Path) -> tuple[DoctorCheck, ...]:
+    if product is Product.GEMINI:
+        return (
+            DoctorCheck(
+                CheckLevel.OK,
+                "hooks.enabled",
+                f"agy loads plugins from {config_home / 'plugins'} without registration",
+                target,
+            ),
+        )
     if product is Product.CODEX:
         config_path = config_home / "config.toml"
         try:
@@ -883,6 +900,176 @@ def _hook_feature_checks(target: str, product: Product, config_home: Path) -> tu
             ),
         )
     return (DoctorCheck(CheckLevel.OK, "hooks.enabled", "Claude hooks are not disabled", target),)
+
+
+_GEMINI_HOOKS_JSON_MAX_BYTES = 1024 * 1024
+_GEMINI_AGENTS_MD_SCAN_BYTES = 64 * 1024
+
+
+class _ProbeStatus(StrEnum):
+    OK = "ok"
+    ABSENT = "absent"
+    NOT_REGULAR = "not-regular"
+    TOO_LARGE = "too-large"
+    ERROR = "error"
+
+
+def _read_regular_capped(path: Path, cap: int, *, nofollow: bool) -> tuple[_ProbeStatus, bytes]:
+    """Read at most ``cap`` bytes of a regular file without blocking on special files.
+
+    The descriptor is opened non-blocking (and without following a final symlink
+    when ``nofollow``), then checked with fstat so the type and size are those of
+    the file actually read.
+    """
+
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | (getattr(os, "O_NOFOLLOW", 0) if nofollow else 0)
+    )
+    if not nofollow:
+        # Follow the link but never open a device or FIFO it points at; fstat below re-checks the opened file.
+        try:
+            followed = os.stat(path)
+        except FileNotFoundError:
+            return _ProbeStatus.ABSENT, b""
+        except OSError:
+            return _ProbeStatus.ERROR, b""
+        if not stat.S_ISREG(followed.st_mode):
+            return _ProbeStatus.NOT_REGULAR, b""
+    try:
+        descriptor = os.open(path, flags)
+    except FileNotFoundError:
+        return _ProbeStatus.ABSENT, b""
+    except OSError as exc:
+        if nofollow and exc.errno == errno.ELOOP:
+            return _ProbeStatus.NOT_REGULAR, b""
+        return _ProbeStatus.ERROR, b""
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            return _ProbeStatus.NOT_REGULAR, b""
+        if nofollow and info.st_size > cap:
+            return _ProbeStatus.TOO_LARGE, b""
+        with os.fdopen(descriptor, "rb", closefd=False) as handle:
+            return _ProbeStatus.OK, handle.read(cap + 1 if nofollow else cap)
+    except OSError:
+        return _ProbeStatus.ERROR, b""
+    finally:
+        os.close(descriptor)
+
+
+def _gemini_host_checks(target: TargetConfig) -> list[DoctorCheck]:
+    """Read-only agy checks: AGENTS.md next to the owned GEMINI.md, and Orca's hooks.json group presence.
+
+    AGENTS.md follows symlinks (agy does) but only regular files are read; hooks.json is opened
+    without following symlinks and checked on the descriptor; only key presence is reported.
+    """
+
+    checks: list[DoctorCheck] = []
+    agents = target.config_home / "AGENTS.md"
+    status, head = _read_regular_capped(agents, _GEMINI_AGENTS_MD_SCAN_BYTES, nofollow=False)
+    agents_message: str | None = None
+    if status is _ProbeStatus.ERROR:
+        agents_message = f"{agents} could not be inspected; agy may load it as always-on policy"
+    elif status is _ProbeStatus.OK:
+        if head.strip():
+            agents_message = (
+                f"{agents} is non-empty; agy loads it as always-on policy next to the Bridge-owned GEMINI.md"
+            )
+        elif len(head) >= _GEMINI_AGENTS_MD_SCAN_BYTES:
+            agents_message = f"{agents} is larger than 64 KiB of whitespace; agy may load it as always-on policy"
+    if agents_message is not None:
+        checks.append(DoctorCheck(CheckLevel.WARNING, "gemini.agents-md", agents_message, target.name))
+
+    suffix = "; the Bridge never edits hooks.json"
+    hooks = target.config_home / "hooks.json"
+    message = f"hooks.json has no orca-status group{suffix}"
+    try:
+        lstat_mode: int | None = os.lstat(hooks).st_mode
+    except FileNotFoundError:
+        lstat_mode = None
+    except OSError:
+        lstat_mode = None
+        message = f"hooks.json could not be inspected{suffix}"
+    if lstat_mode is not None:
+        if not stat.S_ISREG(lstat_mode):
+            message = f"hooks.json is not a regular file{suffix}"
+        else:
+            status, raw = _read_regular_capped(hooks, _GEMINI_HOOKS_JSON_MAX_BYTES, nofollow=True)
+            if status is _ProbeStatus.NOT_REGULAR:
+                message = f"hooks.json is not a regular file{suffix}"
+            elif status is _ProbeStatus.TOO_LARGE or len(raw) > _GEMINI_HOOKS_JSON_MAX_BYTES:
+                message = f"hooks.json is too large to inspect{suffix}"
+            elif status is _ProbeStatus.ERROR:
+                message = f"hooks.json could not be inspected{suffix}"
+            elif status is _ProbeStatus.OK:
+                try:
+                    payload = json.loads(raw)
+                except (ValueError, RecursionError, MemoryError):
+                    payload = None
+                if not isinstance(payload, dict):
+                    message = f"hooks.json could not be parsed{suffix}"
+                elif "orca-status" in payload:
+                    message = f"orca-status group is present{suffix}"
+    checks.append(DoctorCheck(CheckLevel.INFO, "hooks.orca-status", message, target.name))
+    return checks
+
+
+def _gemini_skill_projection_checks(config: BridgeConfig, inventory: CatalogInventory) -> list[DoctorCheck]:
+    """Warn when skills gated to a gemini target are not projected into <user_home>/.agents/skills
+    by an enabled same-platform Codex target that selects skills (ADR-0010 decision: skills)."""
+
+    gemini_targets = [t for t in config.targets if t.enabled and t.product is Product.GEMINI]
+    if not gemini_targets:
+        return []
+    try:
+        resolved = resolve_inventory(inventory)
+    except GovernanceError:
+        return []
+    checks: list[DoctorCheck] = []
+    for gemini in gemini_targets:
+        wanted = {artifact.name for artifact in resolved.skills_for_target(gemini)}
+        if not wanted:
+            continue
+        windows = gemini.platform is Platform.WINDOWS
+        root = gemini.user_home / ".agents" / "skills"
+        projected: set[str] = set()
+        for codex in config.targets:
+            codex_root = skill_root_for_target(codex)
+            if (
+                codex_root is not None
+                and codex.enabled
+                and codex.product is Product.CODEX
+                and Component.SKILLS in codex.components
+                and codex.platform is gemini.platform
+                and path_comparison_key(codex_root, windows=windows) == path_comparison_key(root, windows=windows)
+            ):
+                projected.update(artifact.name for artifact in resolved.skills_for_target(codex))
+        missing = sorted(wanted - projected)
+        if missing:
+            checks.append(
+                DoctorCheck(
+                    CheckLevel.WARNING,
+                    "skills.gemini-projection",
+                    (
+                        f"skills targeted at gemini are not projected into {root} by a Codex target on this host: "
+                        f"{', '.join(missing)}"
+                    ),
+                    gemini.name,
+                )
+            )
+        else:
+            checks.append(
+                DoctorCheck(
+                    CheckLevel.OK,
+                    "skills.gemini-projection",
+                    f"skills targeted at gemini are projected into {root}",
+                    gemini.name,
+                )
+            )
+    return checks
 
 
 def _nested(payload: dict[str, Any], *keys: str) -> Any:

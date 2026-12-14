@@ -3,12 +3,19 @@
 from __future__ import annotations
 
 import json
+import os
+from dataclasses import replace
 from pathlib import Path
 
+import pytest
+
 from agent_config_bridge import cli
+from agent_config_bridge import doctor as doctor_module
 from agent_config_bridge.catalog import discover_catalog
 from agent_config_bridge.doctor import CheckLevel, DoctorCheck, run_doctor
+from agent_config_bridge.models import BridgeConfig, Component, Product
 from agent_config_bridge.planner import build_plan
+from tests.conftest import make_catalog, make_config
 from tests.test_gemini_mcp import (
     GITHUB,
     MEMORY_URL,
@@ -99,3 +106,289 @@ def test_doctor_gemini_env_manifest_reports_error(tmp_path: Path, capsys) -> Non
     captured = capsys.readouterr()
     assert code == 1
     assert "mcp.state" in captured.out
+
+
+def _host_config(
+    tmp_path: Path,
+    *,
+    codex_components: frozenset[Component] = frozenset({Component.SKILLS}),
+    gemini_components: frozenset[Component] = frozenset({Component.INSTRUCTIONS, Component.HOOKS}),
+    skills: tuple[str, ...] = ("hello", "extra"),
+) -> BridgeConfig:
+    catalog = make_catalog(tmp_path / "catalog", skills=skills)
+    base = make_config(tmp_path, catalog, product=Product.GEMINI, components=gemini_components, target_name="agy")
+    gemini = base.targets[0]
+    codex_base = make_config(tmp_path, catalog, product=Product.CODEX, components=codex_components, target_name="cdx")
+    codex = codex_base.targets[0]
+    return replace(base, components=codex_components | gemini_components, targets=(codex, gemini))
+
+
+def _gemini_home(config: BridgeConfig) -> Path:
+    return config.targets[1].config_home
+
+
+def test_doctor_warns_on_non_empty_agents_md(tmp_path: Path) -> None:
+    config = _host_config(tmp_path)
+    home = _gemini_home(config)
+    home.mkdir(parents=True)
+    agents = home / "AGENTS.md"
+
+    agents.write_text("# policy\n", encoding="utf-8")
+    (warning,) = _doctor(config)["gemini.agents-md"]
+    assert warning.level is CheckLevel.WARNING
+    assert str(agents) in warning.message
+
+    agents.write_text("  \n\t\n", encoding="utf-8")
+    assert "gemini.agents-md" not in _doctor(config)
+
+
+def test_doctor_warns_on_agents_md_symlink_to_non_empty_file(tmp_path: Path) -> None:
+    config = _host_config(tmp_path)
+    home = _gemini_home(config)
+    home.mkdir(parents=True)
+    real = tmp_path / "real.md"
+    real.write_text("# policy\n", encoding="utf-8")
+    (home / "AGENTS.md").symlink_to(real)
+
+    (warning,) = _doctor(config)["gemini.agents-md"]
+
+    assert warning.level is CheckLevel.WARNING
+    assert "is non-empty" in warning.message
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFOs require POSIX")
+def test_doctor_agents_md_symlink_to_fifo_neither_hangs_nor_warns(tmp_path: Path) -> None:
+    config = _host_config(tmp_path)
+    home = _gemini_home(config)
+    home.mkdir(parents=True)
+    fifo = tmp_path / "fifo"
+    os.mkfifo(fifo)
+    (home / "AGENTS.md").symlink_to(fifo)
+
+    assert "gemini.agents-md" not in _doctor(config)
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="file modes do not block reads on Windows or as root",
+)
+def test_doctor_warns_when_agents_md_is_unreadable(tmp_path: Path) -> None:
+    config = _host_config(tmp_path)
+    home = _gemini_home(config)
+    home.mkdir(parents=True)
+    agents = home / "AGENTS.md"
+    agents.write_text("# policy\n", encoding="utf-8")
+    agents.chmod(0)
+
+    (warning,) = _doctor(config)["gemini.agents-md"]
+
+    assert warning.level is CheckLevel.WARNING
+    assert "could not be inspected" in warning.message
+
+
+def test_doctor_warns_when_agents_md_is_whitespace_beyond_scan_cap(tmp_path: Path) -> None:
+    config = _host_config(tmp_path)
+    home = _gemini_home(config)
+    home.mkdir(parents=True)
+    (home / "AGENTS.md").write_text(" " * (64 * 1024 + 10), encoding="utf-8")
+
+    (warning,) = _doctor(config)["gemini.agents-md"]
+
+    assert warning.level is CheckLevel.WARNING
+    assert "larger than 64 KiB" in warning.message
+
+
+def test_doctor_agents_md_policy_after_leading_whitespace_warns(tmp_path: Path) -> None:
+    config = _host_config(tmp_path)
+    home = _gemini_home(config)
+    home.mkdir(parents=True)
+    (home / "AGENTS.md").write_text(" " * 1000 + "# policy", encoding="utf-8")
+
+    (warning,) = _doctor(config)["gemini.agents-md"]
+
+    assert "is non-empty" in warning.message
+
+
+def test_doctor_hooks_json_deep_nesting_is_unparsed_not_a_crash(tmp_path: Path) -> None:
+    config = _host_config(tmp_path)
+    home = _gemini_home(config)
+    home.mkdir(parents=True)
+    (home / "hooks.json").write_text("[" * 200000, encoding="utf-8")
+
+    (check,) = _doctor(config)["hooks.orca-status"]
+
+    assert "could not be parsed" in check.message
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="file modes do not block reads on Windows or as root",
+)
+def test_doctor_hooks_json_unreadable_is_inspection_failure(tmp_path: Path) -> None:
+    config = _host_config(tmp_path)
+    home = _gemini_home(config)
+    home.mkdir(parents=True)
+    hooks = home / "hooks.json"
+    hooks.write_text("{}", encoding="utf-8")
+    hooks.chmod(0)
+
+    (check,) = _doctor(config)["hooks.orca-status"]
+
+    assert "could not be inspected" in check.message
+    assert "could not be parsed" not in check.message
+
+
+def test_doctor_hooks_json_size_is_checked_on_the_open_descriptor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _host_config(tmp_path)
+    home = _gemini_home(config)
+    home.mkdir(parents=True)
+    hooks = home / "hooks.json"
+    hooks.write_text("{}", encoding="utf-8")
+    real_lstat = os.lstat
+
+    def small_lstat(path: object, *args: object, **kwargs: object) -> os.stat_result:
+        info = real_lstat(path, *args, **kwargs)  # type: ignore[arg-type]
+        if str(path) == str(hooks):
+            hooks.write_text(" " * (2 * 1024 * 1024), encoding="utf-8")
+        return info
+
+    monkeypatch.setattr(doctor_module.os, "lstat", small_lstat)
+
+    (check,) = _doctor(config)["hooks.orca-status"]
+
+    assert "too large" in check.message
+
+
+def test_doctor_reports_orca_status_presence_only(tmp_path: Path) -> None:
+    config = _host_config(tmp_path)
+    home = _gemini_home(config)
+    home.mkdir(parents=True)
+    hooks = home / "hooks.json"
+
+    (absent,) = _doctor(config)["hooks.orca-status"]
+    assert absent.level is CheckLevel.INFO
+    assert "no orca-status group" in absent.message
+
+    hooks.write_text(
+        json.dumps({"orca-status": {"Stop": [{"type": "command", "command": "secret-cmd"}]}}), encoding="utf-8"
+    )
+    (present,) = _doctor(config)["hooks.orca-status"]
+    assert present.level is CheckLevel.INFO
+    assert "orca-status group is present" in present.message
+    assert "secret-cmd" not in present.message
+    assert "never edits hooks.json" in present.message
+
+    hooks.write_text("{not json", encoding="utf-8")
+    (bad,) = _doctor(config)["hooks.orca-status"]
+    assert "could not be parsed" in bad.message
+
+    hooks.write_text("[1]", encoding="utf-8")
+    (not_dict,) = _doctor(config)["hooks.orca-status"]
+    assert "could not be parsed" in not_dict.message
+
+    hooks.write_text(" " * (2 * 1024 * 1024), encoding="utf-8")
+    (big,) = _doctor(config)["hooks.orca-status"]
+    assert "too large" in big.message
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFOs require POSIX")
+def test_doctor_does_not_follow_hooks_json_special_file(tmp_path: Path) -> None:
+    config = _host_config(tmp_path)
+    home = _gemini_home(config)
+    home.mkdir(parents=True)
+    fifo = tmp_path / "fifo"
+    os.mkfifo(fifo)
+    (home / "hooks.json").symlink_to(fifo)
+
+    (check,) = _doctor(config)["hooks.orca-status"]
+
+    assert "not a regular file" in check.message
+
+
+def test_doctor_gemini_skill_projection(tmp_path: Path) -> None:
+    config = _host_config(tmp_path)
+    (ok,) = _doctor(config)["skills.gemini-projection"]
+    assert ok.level is CheckLevel.OK
+
+    gemini = config.targets[1]
+    elsewhere = replace(
+        config.targets[0],
+        user_home=tmp_path / "other-home",
+        config_home=tmp_path / "other-home" / ".codex",
+    )
+    moved = replace(config, targets=(elsewhere, gemini))
+    (warning,) = _doctor(moved)["skills.gemini-projection"]
+    assert warning.level is CheckLevel.WARNING
+    assert "extra, hello" in warning.message
+    assert str(gemini.user_home / ".agents" / "skills") in warning.message
+
+    no_skills = _host_config(tmp_path / "ns", codex_components=frozenset({Component.MCP}))
+    (warning,) = _doctor(no_skills)["skills.gemini-projection"]
+    assert warning.level is CheckLevel.WARNING
+    assert "extra, hello" in warning.message
+
+
+def test_doctor_skips_marketplace_preflight_for_gemini(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail(*args: object, **kwargs: object) -> str:
+        raise AssertionError("probe_marketplace_source must not run for gemini")
+
+    monkeypatch.setattr(doctor_module, "probe_marketplace_source", fail)
+    config = _host_config(tmp_path, codex_components=frozenset({Component.MCP}))
+    hook = config.catalog / "hooks" / "alpha" / "gemini"
+    hook.mkdir(parents=True)
+    (hook / "hooks.json").write_text(
+        json.dumps({"alpha": {"SessionStart": [{"type": "command", "command": "/usr/bin/true", "timeout": 5}]}}),
+        encoding="utf-8",
+    )
+    (config.catalog / "hooks" / ".version").write_text("0.1.0\n", encoding="utf-8")
+    monkeypatch.setenv("PATH", "")
+
+    checks = _doctor(config)
+
+    assert all(check.target != "agy" for check in checks.get("plugins.marketplace-preflight", []))
+
+
+def test_doctor_gemini_executable_is_agy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = _host_config(tmp_path)
+    monkeypatch.setenv("PATH", "")
+
+    executables = _doctor(config)["target.executable"]
+
+    gemini = next(check for check in executables if check.target == "agy")
+    assert "agy executable was not found" in gemini.message
+
+
+def test_doctor_gemini_hook_feature_check(tmp_path: Path) -> None:
+    config = _host_config(tmp_path)
+    home = _gemini_home(config)
+    home.mkdir(parents=True)
+    (home / "settings.json").write_text("{not json", encoding="utf-8")
+
+    checks = _doctor(config)
+
+    gemini = next(check for check in checks["hooks.enabled"] if check.target == "agy")
+    assert gemini.level is CheckLevel.OK
+    assert gemini.message == f"agy loads plugins from {home / 'plugins'} without registration"
+    assert "hooks.config-unreadable" not in checks
+
+
+@pytest.mark.skipif(not os.path.exists(os.devnull) or os.name != "posix", reason="needs a POSIX device node")
+def test_doctor_agents_md_symlink_to_device_is_never_opened(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = _host_config(tmp_path)
+    home = _gemini_home(config)
+    home.mkdir(parents=True)
+    agents = home / "AGENTS.md"
+    agents.symlink_to(os.devnull)
+    real_open = os.open
+    opened: list[str] = []
+
+    def tracking_open(path, flags, *args, **kwargs):  # type: ignore[no-untyped-def]
+        opened.append(os.fspath(path))
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", tracking_open)
+    checks = _doctor(config)
+    assert os.fspath(agents) not in opened
+    assert "gemini.agents-md" not in checks
