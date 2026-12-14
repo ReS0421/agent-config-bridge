@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_config_bridge.catalog import Artifact, CatalogInventory, is_windows_portable_path_component
+from agent_config_bridge.gemini_hooks import GEMINI_HOOK_PLUGIN_NAME, GEMINI_HOOK_SOURCE_ID
 from agent_config_bridge.mcp import CODEX_MCP_LAYOUT, LEAF_MCP_PRODUCTS, LeafMcpLayout, leaf_mcp_layout
 from agent_config_bridge.models import BridgeConfig, Component, LinkMode, Platform, Product, TargetConfig
 from agent_config_bridge.path_safety import path_comparison_key
@@ -19,6 +20,7 @@ from agent_config_bridge.platforms import product_home_environment_unsets
 
 __all__ = [
     "BridgeStateError",
+    "HookPluginState",
     "InstructionStateEntry",
     "RegistrationState",
     "SchedulerState",
@@ -28,10 +30,12 @@ __all__ = [
     "desired_plugin_names",
     "effective_link_mode",
     "find_orphaned_target_states",
+    "hook_plugin_state_path",
     "instruction_state_path",
     "McpState",
     "mcp_state_path",
     "read_claude_mcp_ownership",
+    "read_hook_plugin_state",
     "read_instruction_state",
     "read_mcp_leaf_state",
     "read_mcp_state",
@@ -47,6 +51,7 @@ __all__ = [
     "skill_root_for_target",
     "skill_state_path",
     "write_claude_mcp_ownership",
+    "write_hook_plugin_state",
     "write_instruction_state",
     "write_mcp_leaf_state",
     "write_mcp_state",
@@ -147,6 +152,14 @@ class SchedulerState:
     config_path: str
 
 
+@dataclass(frozen=True, slots=True)
+class HookPluginState:
+    """Ownership proof for the gemini hook plugin directory; digests live in its marker."""
+
+    name: str
+    source_id: str
+
+
 def desired_plugin_names(
     target: TargetConfig,
     inventory: CatalogInventory,
@@ -159,6 +172,9 @@ def desired_plugin_names(
     non-empty, so a fully gated-out target deregisters it on reconcile.
     """
 
+    if target.product is Product.GEMINI:
+        # Gemini hooks are a target-local managed copy, never a registered marketplace plugin.
+        return ()
     names: list[str] = []
     if Component.PLUGINS in target.components:
         names.extend(artifact.name for artifact in inventory.plugins)
@@ -177,6 +193,12 @@ def registration_marketplace_source(config: BridgeConfig, target: TargetConfig) 
     """Return the normalized stable marketplace source recorded for a target."""
 
     return _path_identity(config.state_dir / "marketplace", target.platform)
+
+
+def hook_plugin_state_path(config: BridgeConfig, target: TargetConfig) -> Path:
+    """Return the validated per-target gemini hook-plugin ownership record path."""
+
+    return _state_path(config, target, "hook-plugin.json")
 
 
 def skill_state_path(config: BridgeConfig, target: TargetConfig) -> Path:
@@ -700,6 +722,52 @@ def write_claude_mcp_ownership(
     write_mcp_state(config, target, McpState(leaves=current.leaves, claude_servers=tuple(sorted(servers))))
 
 
+def read_hook_plugin_state(config: BridgeConfig, target: TargetConfig) -> HookPluginState | None:
+    """Read the gemini hook-plugin ownership record, or ``None`` when absent."""
+
+    path = hook_plugin_state_path(config, target)
+    if not path.exists():
+        if path.is_symlink():
+            raise BridgeStateError(f"hook plugin ownership state is a broken symlink: {path}")
+        return None
+    payload = _read_state_payload(path, "hook plugin ownership state")
+    try:
+        if (
+            type(payload["schema_version"]) is not int
+            or payload["schema_version"] != 1
+            or payload["target"] != target.name
+        ):
+            raise ValueError("schema version or target does not match")
+        _require_identity(payload, _hook_plugin_identity(target), path)
+        if payload["plugin"] != GEMINI_HOOK_PLUGIN_NAME or payload["source_id"] != GEMINI_HOOK_SOURCE_ID:
+            raise ValueError("plugin or source does not match")
+    except (KeyError, ValueError) as exc:
+        raise BridgeStateError(f"invalid hook plugin ownership state: {path}") from exc
+    return HookPluginState(name=GEMINI_HOOK_PLUGIN_NAME, source_id=GEMINI_HOOK_SOURCE_ID)
+
+
+def write_hook_plugin_state(config: BridgeConfig, target: TargetConfig, state: HookPluginState | None) -> None:
+    """Atomically record or clear the gemini hook-plugin ownership record."""
+
+    path = hook_plugin_state_path(config, target)
+    if state is None:
+        _remove_state_document(path, "hook plugin ownership state")
+        return
+    if state.name != GEMINI_HOOK_PLUGIN_NAME or state.source_id != GEMINI_HOOK_SOURCE_ID:
+        raise BridgeStateError(f"refusing to record unexpected hook plugin ownership: {path}")
+    _write_state_document(
+        path,
+        {
+            "schema_version": 1,
+            "target": target.name,
+            "identity": _hook_plugin_identity(target),
+            "plugin": state.name,
+            "source_id": state.source_id,
+        },
+        "hook plugin ownership state",
+    )
+
+
 def write_scheduler_state(
     config: BridgeConfig,
     target: TargetConfig,
@@ -836,6 +904,7 @@ def find_orphaned_target_states(config: BridgeConfig) -> tuple[str, ...]:
                 "scheduler.json",
                 "instructions.json",
                 "mcp.json",
+                "hook-plugin.json",
             )
         )
         if has_state and candidate.name not in enabled_names:
@@ -905,6 +974,14 @@ def _scheduler_identity(target: TargetConfig) -> dict[str, str]:
         "product": target.product.value,
         "platform": target.platform.value,
         "user_home": _path_identity(target.user_home, target.platform),
+        "config_home": _path_identity(target.config_home, target.platform),
+    }
+
+
+def _hook_plugin_identity(target: TargetConfig) -> dict[str, str]:
+    return {
+        "product": target.product.value,
+        "platform": target.platform.value,
         "config_home": _path_identity(target.config_home, target.platform),
     }
 

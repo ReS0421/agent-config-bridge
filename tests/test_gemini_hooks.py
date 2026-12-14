@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import builtins
 import json
+import os
+import shutil
 from dataclasses import replace
 from pathlib import Path
 
@@ -13,9 +16,23 @@ from agent_config_bridge.catalog import CatalogError, discover_catalog
 from agent_config_bridge.filesystem import MANAGED_MARKER, tree_digest
 from agent_config_bridge.gemini_hooks import GEMINI_HOOK_PLUGIN_NAME, GEMINI_HOOK_SOURCE_ID
 from agent_config_bridge.governance import resolve_inventory
-from agent_config_bridge.models import Component, Product, RetentionConfig
+from agent_config_bridge.models import Component, LinkMode, Platform, Product, RetentionConfig, Surface
+from agent_config_bridge.planner import Disposition, Operation, build_plan
 from agent_config_bridge.renderer import RenderError, gemini_hook_package_digest, render_gemini_hook_package
 from agent_config_bridge.retention import build_retention_plan
+from agent_config_bridge.state import (
+    BridgeStateError,
+    HookPluginState,
+    SettingsState,
+    SettingStateEntry,
+    desired_plugin_names,
+    find_orphaned_target_states,
+    hook_plugin_state_path,
+    read_hook_plugin_state,
+    write_hook_plugin_state,
+    write_registered_plugins,
+    write_settings_state,
+)
 from tests.conftest import make_catalog, make_config
 
 
@@ -335,3 +352,475 @@ def test_retention_blocks_same_named_group_with_foreign_marker(tmp_path: Path, s
     plan = build_retention_plan(config)
 
     assert plan.blockers
+
+
+# --- Task 9: hook-plugin ownership state and planning -------------------------------------------------------------
+
+
+def _plan_config(tmp_path: Path):
+    catalog = make_catalog(tmp_path / "catalog", skills=())
+    _gemini_hook(catalog, "alpha", _valid("alpha"))
+    config = make_config(
+        tmp_path,
+        catalog,
+        product=Product.GEMINI,
+        mode=LinkMode.COPY,
+        components=frozenset({Component.HOOKS}),
+    )
+    return config, discover_catalog(config)
+
+
+def _hook_actions(plan):
+    return [action for action in plan.actions if action.component is Component.HOOKS]
+
+
+def _plugin_destination(config) -> Path:
+    return config.targets[0].config_home / "plugins" / GEMINI_HOOK_PLUGIN_NAME
+
+
+def _write_marker(destination: Path, digest: str) -> None:
+    destination.mkdir(parents=True, exist_ok=True)
+    (destination / MANAGED_MARKER).write_text(
+        json.dumps({"schema_version": 1, "source_id": GEMINI_HOOK_SOURCE_ID, "installed_digest": digest}),
+        encoding="utf-8",
+    )
+
+
+def _installed(config, inventory) -> Path:
+    resolved = resolve_inventory(inventory)
+    destination = _plugin_destination(config)
+    render_gemini_hook_package(
+        resolved.hooks_for_target(config.targets[0]), inventory.hook_version, resolved.report, destination
+    )
+    digest = tree_digest(destination, ignore_bytecode_caches=True)
+    _write_marker(destination, digest)
+    return destination
+
+
+def test_plan_creates_gemini_hook_plugin_copy(tmp_path: Path) -> None:
+    config, inventory = _plan_config(tmp_path)
+    plan = build_plan(config, inventory)
+    resolved = resolve_inventory(inventory)
+    target = config.targets[0]
+
+    (action,) = _hook_actions(plan)
+    assert action.operation is Operation.COPY
+    assert action.disposition is Disposition.CREATE
+    assert action.name == GEMINI_HOOK_PLUGIN_NAME
+    assert action.destination == _plugin_destination(config)
+    assert action.source == inventory.root / "hooks"
+    assert action.source_id == "hooks/gemini-plugin"
+    assert action.source_digest == gemini_hook_package_digest(
+        resolved.hooks_for_target(target), inventory.hook_version, resolved.report
+    )
+    assert not any(a.target == "marketplace" for a in plan.actions)
+    assert plan.commands == ()
+    assert not any("plugin registration" in warning for warning in plan.warnings)
+
+
+def test_plan_reviews_gemini_hook_commands(tmp_path: Path) -> None:
+    config, inventory = _plan_config(tmp_path)
+    plan = build_plan(config, inventory)
+    assert (
+        "target: hook alpha/gemini group='alpha' event=SessionStart type='command' command='/usr/bin/true'"
+        in plan.reviews
+    )
+
+
+def test_unmarked_plugin_directory_is_unowned_conflict(tmp_path: Path) -> None:
+    config, inventory = _plan_config(tmp_path)
+    destination = _plugin_destination(config)
+    destination.mkdir(parents=True)
+    (destination / "plugin.json").write_text("{}", encoding="utf-8")
+
+    (action,) = _hook_actions(build_plan(config, inventory))
+    assert action.disposition is Disposition.CONFLICT
+    assert action.detail == "hook plugin directory has no bridge provenance marker"
+
+
+def test_marked_directory_without_state_is_conflict(tmp_path: Path) -> None:
+    config, inventory = _plan_config(tmp_path)
+    _installed(config, inventory)
+
+    (action,) = _hook_actions(build_plan(config, inventory))
+    assert action.disposition is Disposition.CONFLICT
+    assert action.detail == "existing hook plugin directory has no matching target ownership state"
+
+
+def test_owned_plugin_noop_drift_and_update(tmp_path: Path) -> None:
+    config, inventory = _plan_config(tmp_path)
+    target = config.targets[0]
+    destination = _installed(config, inventory)
+    write_hook_plugin_state(config, target, HookPluginState(GEMINI_HOOK_PLUGIN_NAME, GEMINI_HOOK_SOURCE_ID))
+
+    (action,) = _hook_actions(build_plan(config, inventory))
+    assert action.disposition is Disposition.NOOP
+
+    (destination / "extra.txt").write_text("drift", encoding="utf-8")
+    (action,) = _hook_actions(build_plan(config, inventory))
+    assert action.disposition is Disposition.CONFLICT
+    assert action.detail == "managed copy was modified after installation"
+    (destination / "extra.txt").unlink()
+
+    document = inventory.root / "hooks" / "alpha" / "gemini" / "hooks.json"
+    changed = _valid("alpha")
+    changed["alpha"]["SessionStart"][0]["timeout"] = 9  # type: ignore[index]
+    document.write_text(json.dumps(changed), encoding="utf-8")
+    (action,) = _hook_actions(build_plan(config, discover_catalog(config)))
+    assert action.disposition is Disposition.UPDATE
+    assert action.link_mode is LinkMode.COPY
+
+
+def test_deselected_plugin_removal_and_foreign_directory(tmp_path: Path) -> None:
+    config, inventory = _plan_config(tmp_path)
+    target = config.targets[0]
+    deselected = replace(config, targets=(replace(target, components=frozenset()),))
+
+    # A foreign directory without state is never ours: no action.
+    destination = _plugin_destination(config)
+    destination.mkdir(parents=True)
+    assert _hook_actions(build_plan(deselected, inventory)) == []
+
+    destination.rmdir()
+    destination = _installed(config, inventory)
+    write_hook_plugin_state(config, target, HookPluginState(GEMINI_HOOK_PLUGIN_NAME, GEMINI_HOOK_SOURCE_ID))
+    (action,) = _hook_actions(build_plan(deselected, inventory))
+    assert action.operation is Operation.REMOVE
+    assert action.disposition is Disposition.REMOVE
+
+    (destination / "extra.txt").write_text("drift", encoding="utf-8")
+    (action,) = _hook_actions(build_plan(deselected, inventory))
+    assert action.disposition is Disposition.CONFLICT
+
+    shutil.rmtree(destination)
+    (action,) = _hook_actions(build_plan(deselected, inventory))
+    assert action.disposition is Disposition.NOOP
+
+
+def test_plan_never_touches_hooks_json(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config, inventory = _plan_config(tmp_path)
+    hooks_json = config.targets[0].config_home / "hooks.json"
+    hooks_json.parent.mkdir(parents=True, exist_ok=True)
+    hooks_json.write_text('{"orca-status": {}}', encoding="utf-8")
+    before = hooks_json.read_bytes()
+    reads: list[Path] = []
+    original_bytes, original_text = Path.read_bytes, Path.read_text
+
+    def record_bytes(self: Path) -> bytes:
+        reads.append(self)
+        return original_bytes(self)
+
+    def record_text(self: Path, *args: object, **kwargs: object) -> str:
+        reads.append(self)
+        return original_text(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "read_bytes", record_bytes)
+    monkeypatch.setattr(Path, "read_text", record_text)
+    build_plan(config, inventory)
+
+    assert hooks_json not in reads
+    assert hooks_json.read_bytes() == before
+
+
+def test_hook_plugin_state_round_trip(tmp_path: Path) -> None:
+    config, _ = _plan_config(tmp_path)
+    target = config.targets[0]
+    state = HookPluginState(GEMINI_HOOK_PLUGIN_NAME, GEMINI_HOOK_SOURCE_ID)
+    assert read_hook_plugin_state(config, target) is None
+
+    write_hook_plugin_state(config, target, state)
+    assert read_hook_plugin_state(config, target) == state
+    assert find_orphaned_target_states(replace(config, targets=(replace(target, name="other"),))) == ("target",)
+
+    moved = replace(target, config_home=target.config_home.parent / "elsewhere")
+    with pytest.raises(BridgeStateError):
+        read_hook_plugin_state(config, moved)
+
+    write_hook_plugin_state(config, target, None)
+    assert read_hook_plugin_state(config, target) is None
+    assert not hook_plugin_state_path(config, target).exists()
+
+
+def test_hook_plugin_state_rejects_foreign_identity_fields(tmp_path: Path) -> None:
+    config, _ = _plan_config(tmp_path)
+    target = config.targets[0]
+    write_hook_plugin_state(config, target, HookPluginState(GEMINI_HOOK_PLUGIN_NAME, GEMINI_HOOK_SOURCE_ID))
+    path = hook_plugin_state_path(config, target)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload["plugin"] = "something-else"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(BridgeStateError):
+        read_hook_plugin_state(config, target)
+
+
+def test_desired_plugin_names_empty_for_gemini(tmp_path: Path) -> None:
+    config, inventory = _plan_config(tmp_path)
+    resolved = resolve_inventory(inventory)
+    target = config.targets[0]
+    assert desired_plugin_names(target, inventory, resolved.hooks_for_target(target)) == ()
+
+
+def test_gemini_package_uses_target_gated_hooks(tmp_path: Path) -> None:
+    catalog = make_catalog(tmp_path / "catalog", skills=())
+    _gemini_hook(catalog, "alpha", _valid("alpha"))
+    _gemini_hook(catalog, "beta", _valid("beta"))
+    governance = catalog / "governance"
+    governance.mkdir()
+    (governance / "policy.toml").write_text('schema_version = 1\nmode = "required"\n', encoding="utf-8")
+    for name, platform in (("alpha", "linux"), ("beta", "windows")):
+        (governance / f"hook-{name}.toml").write_text(
+            f'id = "hook-{name}"\ncapability_kind = "event-handler"\ndelivery = "plugin"\nlifecycle = "active"\n'
+            'failure_policy = "advisory"\nowner = "test"\nlast_reviewed = "2026-11-01"\n'
+            '[distribution]\nredistribution = "blocked"\n'
+            f'[[targets]]\nproduct = "gemini"\nplatform = "{platform}"\nsurfaces = ["cli"]\n'
+            f'[[artifacts]]\nref = "hooks/{name}"\n[artifacts.provenance]\norigin = "local-original"\n',
+            encoding="utf-8",
+        )
+    base = make_config(
+        tmp_path,
+        catalog,
+        product=Product.GEMINI,
+        mode=LinkMode.COPY,
+        components=frozenset({Component.HOOKS}),
+    )
+    linux = replace(base.targets[0], name="linux", surfaces=frozenset({Surface.CLI}))
+    windows = replace(
+        linux,
+        name="windows",
+        platform=Platform.WINDOWS,
+        config_home=linux.config_home.parent / "win-config",
+    )
+    config = replace(base, targets=(linux, windows))
+    inventory = discover_catalog(config)
+    resolved = resolve_inventory(inventory)
+
+    plan = build_plan(config, inventory)
+
+    by_target = {action.target: action for action in _hook_actions(plan)}
+    for target, hook in ((linux, "alpha"), (windows, "beta")):
+        (gated,) = resolved.hooks_for_target(target)
+        assert gated.name == hook
+        assert by_target[target.name].source_digest == gemini_hook_package_digest(
+            (gated,), inventory.hook_version, resolved.report
+        )
+
+
+# --- Task 9 correction round -----------------------------------------------------------------------------------
+
+
+def _own(config, inventory) -> Path:
+    destination = _installed(config, inventory)
+    write_hook_plugin_state(config, config.targets[0], HookPluginState(GEMINI_HOOK_PLUGIN_NAME, GEMINI_HOOK_SOURCE_ID))
+    return destination
+
+
+def _deselected(config):
+    return replace(config, targets=(replace(config.targets[0], components=frozenset()),))
+
+
+def _symlink_to(link: Path, target: Path) -> None:
+    link.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except OSError as exc:  # pragma: no cover - platform without symlinks
+        pytest.skip(f"symlinks unavailable: {exc}")
+
+
+@pytest.mark.parametrize("removal", [False, True])
+def test_symlinked_plugins_parent_is_conflict(tmp_path: Path, removal: bool) -> None:
+    config, inventory = _plan_config(tmp_path)
+    if removal:
+        _own(config, inventory)
+    outside = tmp_path / "outside"
+    if removal:
+        shutil.move(str(_plugin_destination(config).parent), str(outside))
+    else:
+        outside.mkdir()
+    plugins = config.targets[0].config_home / "plugins"
+    if plugins.exists():
+        shutil.rmtree(plugins)
+    _symlink_to(plugins, outside)
+    effective = _deselected(config) if removal else config
+
+    (action,) = _hook_actions(build_plan(effective, inventory))
+    assert action.disposition is Disposition.CONFLICT
+    assert action.detail == "plugins parent has an unsupported type"
+
+
+def test_symlinked_config_home_is_conflict(tmp_path: Path) -> None:
+    config, inventory = _plan_config(tmp_path)
+    target = config.targets[0]
+    real = tmp_path / "real-config"
+    (real / "plugins").mkdir(parents=True)
+    _symlink_to(target.config_home, real)
+
+    (action,) = _hook_actions(build_plan(config, inventory))
+    assert action.disposition is Disposition.CONFLICT
+    assert action.detail == "plugins parent has an unsupported type"
+
+
+def test_plugins_parent_regular_file_is_conflict(tmp_path: Path) -> None:
+    config, inventory = _plan_config(tmp_path)
+    plugins = config.targets[0].config_home / "plugins"
+    plugins.parent.mkdir(parents=True, exist_ok=True)
+    plugins.write_text("x", encoding="utf-8")
+
+    (action,) = _hook_actions(build_plan(config, inventory))
+    assert action.disposition is Disposition.CONFLICT
+    assert action.detail == "plugins parent has an unsupported type"
+
+
+@pytest.mark.parametrize("removal", [False, True])
+@pytest.mark.parametrize("kind", ["symlink", "file"])
+def test_plugin_destination_wrong_type_is_conflict(tmp_path: Path, removal: bool, kind: str) -> None:
+    config, inventory = _plan_config(tmp_path)
+    if removal:
+        write_hook_plugin_state(
+            config, config.targets[0], HookPluginState(GEMINI_HOOK_PLUGIN_NAME, GEMINI_HOOK_SOURCE_ID)
+        )
+    destination = _plugin_destination(config)
+    if kind == "symlink":
+        real = tmp_path / "real"
+        real.mkdir()
+        _symlink_to(destination, real)
+    else:
+        destination.parent.mkdir(parents=True)
+        destination.write_text("x", encoding="utf-8")
+    effective = _deselected(config) if removal else config
+
+    (action,) = _hook_actions(build_plan(effective, inventory))
+    assert action.disposition is Disposition.CONFLICT
+    assert action.detail == "hook plugin destination exists with an unsupported type"
+
+
+def test_marker_with_other_source_is_conflict(tmp_path: Path) -> None:
+    config, inventory = _plan_config(tmp_path)
+    destination = _own(config, inventory)
+    marker = destination / MANAGED_MARKER
+    payload = json.loads(marker.read_text(encoding="utf-8"))
+    payload["source_id"] = "skills/other"
+    marker.write_text(json.dumps(payload), encoding="utf-8")
+
+    (action,) = _hook_actions(build_plan(config, inventory))
+    assert action.disposition is Disposition.CONFLICT
+    assert action.detail == "hook plugin directory belongs to a different source"
+
+    (action,) = _hook_actions(build_plan(_deselected(config), inventory))
+    assert action.disposition is Disposition.CONFLICT
+    assert action.detail == "previously managed hook plugin marker belongs to another source"
+
+
+def test_removal_with_marker_deleted_is_conflict(tmp_path: Path) -> None:
+    config, inventory = _plan_config(tmp_path)
+    destination = _own(config, inventory)
+    (destination / MANAGED_MARKER).unlink()
+
+    (action,) = _hook_actions(build_plan(_deselected(config), inventory))
+    assert action.disposition is Disposition.CONFLICT
+    assert action.detail == "previously managed hook plugin lost its bridge provenance marker"
+
+
+def test_claude_target_with_gemini_plugins_state_raises(tmp_path: Path) -> None:
+    catalog = make_catalog(tmp_path / "catalog", skills=())
+    gemini = make_config(tmp_path, catalog, product=Product.GEMINI, components=frozenset({Component.HOOKS}))
+    target = gemini.targets[0]
+    claude_target = replace(target, product=Product.CLAUDE_CODE, components=frozenset({Component.SKILLS}))
+    claude = replace(gemini, targets=(claude_target,))
+    # Ownership records written while the target was claude-code ...
+    write_registered_plugins(claude, claude_target, ("x",))
+    write_settings_state(
+        claude, claude_target, SettingsState(True, (), (SettingStateEntry("settings/x", ("a",), "d"),))
+    )
+    # ... then the same target name is switched to gemini.
+    switched = replace(gemini, targets=(replace(target, components=frozenset()),))
+    with pytest.raises(BridgeStateError, match="restore the previous target identity"):
+        build_plan(switched, discover_catalog(switched))
+
+
+@pytest.mark.parametrize("which", ["plugins", "settings"])
+def test_gemini_state_switched_to_claude_raises(tmp_path: Path, which: str) -> None:
+    catalog = make_catalog(tmp_path / "catalog", skills=())
+    config = make_config(tmp_path, catalog, product=Product.GEMINI, components=frozenset({Component.HOOKS}))
+    target = config.targets[0]
+    claude_target = replace(target, product=Product.CLAUDE_CODE, components=frozenset({Component.SKILLS}))
+    claude = replace(config, targets=(claude_target,))
+    if which == "plugins":
+        write_registered_plugins(claude, claude_target, ("x",))
+    else:
+        write_settings_state(
+            claude, claude_target, SettingsState(True, (), (SettingStateEntry("settings/x", ("a",), "d"),))
+        )
+    switched = replace(config, targets=(replace(target, components=frozenset()),))
+    with pytest.raises(BridgeStateError, match="restore the previous target identity"):
+        build_plan(switched, discover_catalog(switched))
+
+
+def test_codex_target_with_gemini_hook_state_raises(tmp_path: Path) -> None:
+    config, _ = _plan_config(tmp_path)
+    target = config.targets[0]
+    write_hook_plugin_state(config, target, HookPluginState(GEMINI_HOOK_PLUGIN_NAME, GEMINI_HOOK_SOURCE_ID))
+    codex_target = replace(target, product=Product.CODEX, components=frozenset({Component.SKILLS}))
+    switched = replace(config, targets=(codex_target,))
+    with pytest.raises(BridgeStateError, match="restore the previous target identity"):
+        build_plan(switched, discover_catalog(switched))
+
+
+def test_hook_plugin_state_rejects_boolean_schema_version(tmp_path: Path) -> None:
+    config, _ = _plan_config(tmp_path)
+    target = config.targets[0]
+    write_hook_plugin_state(config, target, HookPluginState(GEMINI_HOOK_PLUGIN_NAME, GEMINI_HOOK_SOURCE_ID))
+    path = hook_plugin_state_path(config, target)
+    path.write_text(path.read_text(encoding="utf-8").replace('"schema_version": 1', '"schema_version": true'))
+    with pytest.raises(BridgeStateError):
+        read_hook_plugin_state(config, target)
+
+
+def test_plan_never_opens_hooks_json_with_owned_plugin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config, inventory = _plan_config(tmp_path)
+    _own(config, inventory)
+    hooks_json = config.targets[0].config_home / "hooks.json"
+    hooks_json.write_text('{"orca-status": {}}', encoding="utf-8")
+    before = hooks_json.read_bytes()
+    real_open, real_path_open = builtins.open, Path.open
+
+    def guard(path: object) -> None:
+        if os.fspath(path) == os.fspath(hooks_json):  # type: ignore[call-overload]
+            raise AssertionError("plan opened hooks.json")
+
+    def fake_open(file: object, *args: object, **kwargs: object):
+        guard(file)
+        return real_open(file, *args, **kwargs)  # type: ignore[call-overload]
+
+    def fake_path_open(self: Path, *args: object, **kwargs: object):
+        guard(self)
+        return real_path_open(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(builtins, "open", fake_open)
+    monkeypatch.setattr(Path, "open", fake_path_open)
+    for effective in (config, _deselected(config)):
+        build_plan(effective, inventory)
+    monkeypatch.undo()
+    assert hooks_json.read_bytes() == before
+
+
+def test_gemini_non_host_platform_emits_no_registration_warning(tmp_path: Path) -> None:
+    config, inventory = _plan_config(tmp_path)
+    target = replace(config.targets[0], platform=Platform.WINDOWS)
+    windows = replace(config, targets=(target,))
+
+    plan = build_plan(windows, inventory)
+
+    assert _hook_actions(plan)
+    assert not any("plugin registration" in warning for warning in plan.warnings)
+    assert plan.commands == ()
+
+
+def test_removal_with_state_and_unmarked_user_directory_is_conflict(tmp_path: Path) -> None:
+    config, inventory = _plan_config(tmp_path)
+    write_hook_plugin_state(config, config.targets[0], HookPluginState(GEMINI_HOOK_PLUGIN_NAME, GEMINI_HOOK_SOURCE_ID))
+    destination = _plugin_destination(config)
+    destination.mkdir(parents=True)
+    (destination / "plugin.json").write_text("{}", encoding="utf-8")
+
+    (action,) = _hook_actions(build_plan(_deselected(config), inventory))
+    assert action.disposition is Disposition.CONFLICT
