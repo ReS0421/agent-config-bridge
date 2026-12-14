@@ -21,22 +21,28 @@ from agent_config_bridge.governance import (
     run_governance,
 )
 from agent_config_bridge.marketplace_registry import MarketplaceRegistryError, probe_marketplace_source
-from agent_config_bridge.mcp import McpError, McpServer, discover_mcp_servers
+from agent_config_bridge.mcp import LEAF_MCP_PRODUCTS, McpError, McpServer, discover_mcp_servers
 from agent_config_bridge.models import BridgeConfig, Component, Platform, Product, Surface, TargetConfig
 from agent_config_bridge.path_safety import is_directory_reparse_point, path_comparison_key
 from agent_config_bridge.planner import (
     CommandHint,
     Disposition,
     SyncPlan,
-    codex_mcp_unowned_keys,
     desired_mcp_servers,
+    mcp_unowned_keys,
     plan_claude_mcp,
-    plan_codex_mcp,
+    plan_leaf_mcp,
 )
 from agent_config_bridge.platforms import current_platform, product_command, scope_product_home_environment
 from agent_config_bridge.provenance import ROOT_MARKER_FILENAME, read_skill_root_marker
 from agent_config_bridge.scheduler_registration import SchedulerRegistrationError, validate_vendor_executable
-from agent_config_bridge.settings import SettingDisposition, SettingIssue, SettingsError, safe_key
+from agent_config_bridge.settings import (
+    SettingDisposition,
+    SettingIssue,
+    SettingsError,
+    read_settings_document,
+    safe_key,
+)
 from agent_config_bridge.state import (
     BridgeStateError,
     find_orphaned_target_states,
@@ -273,6 +279,28 @@ _MCP_ISSUE_CHECKS = {
 }
 
 
+_GEMINI_UNOWNED_HINT = (
+    "unowned MCP entries already use catalog server names: {names}; run "
+    "`agentbridge mcp adopt --target {target} --name <server>` for exact matches or remove them"
+)
+
+
+def _disabled_gemini_servers(destination: Path, state: Any) -> list[str]:
+    """Return owned gemini server names whose table the user disabled in agy (names only)."""
+
+    document = read_settings_document(Product.GEMINI, destination)
+    servers = document.get("mcpServers")
+    if not isinstance(servers, dict):
+        return []
+    owned = {entry.path[1] for entry in state.leaves.entries if len(entry.path) > 1}
+    disabled: list[str] = []
+    for name in sorted(owned):
+        table = servers.get(name)
+        if isinstance(table, dict) and table.get("disabled") is True:
+            disabled.append(name)
+    return disabled
+
+
 def _mcp_checks(config: BridgeConfig, inventory: CatalogInventory) -> list[DoctorCheck]:
     """Report MCP manifest validity and owned-entry health without writing anything.
 
@@ -319,10 +347,10 @@ def _target_mcp_checks(
     issues: dict[SettingIssue, set[str]] = {}
     checks: list[DoctorCheck] = []
     state = read_mcp_state(config, target)
-    if target.product is Product.CODEX:
+    if target.product in LEAF_MCP_PRODUCTS:
         if not servers and not state.leaves.entries:
             return []
-        codex_plan = plan_codex_mcp(config, target, servers)
+        codex_plan = plan_leaf_mcp(config, target, servers)
         destination = codex_plan.destination
         for change in codex_plan.changes:
             if change.disposition is SettingDisposition.CONFLICT:
@@ -330,7 +358,7 @@ def _target_mcp_checks(
                 if change.issue is SettingIssue.LEFTOVER:
                     name = f"{name} ({', '.join(safe_key(key) for key in change.keys)})"
                 issues.setdefault(change.issue or SettingIssue.DRIFT, set()).add(name)
-        extra_keys = codex_mcp_unowned_keys(codex_plan)
+        extra_keys = mcp_unowned_keys(codex_plan)
         if extra_keys:
             listed = "; ".join(
                 f"{name} ({', '.join(safe_key(key) for key in keys)})" for name, keys in sorted(extra_keys.items())
@@ -339,10 +367,24 @@ def _target_mcp_checks(
                 DoctorCheck(
                     CheckLevel.WARNING,
                     "mcp.unowned-keys",
-                    f"owned Codex MCP server tables carry keys the Bridge does not manage: {listed}",
+                    (
+                        f"owned {'Codex' if target.product is Product.CODEX else 'gemini'} MCP server tables "
+                        f"carry keys the Bridge does not manage: {listed}"
+                    ),
                     target.name,
                 )
             )
+        if target.product is Product.GEMINI:
+            disabled = _disabled_gemini_servers(codex_plan.destination, state)
+            if disabled:
+                checks.append(
+                    DoctorCheck(
+                        CheckLevel.WARNING,
+                        "mcp.disabled",
+                        f"owned gemini MCP servers are disabled in agy: {', '.join(disabled)}",
+                        target.name,
+                    )
+                )
     elif target.platform is not host_platform:
         if not servers and not state.claude_servers:
             return []
@@ -393,6 +435,8 @@ def _target_mcp_checks(
     for issue, (code, template) in _MCP_ISSUE_CHECKS.items():
         names = issues.get(issue)
         if names:
+            if code == "mcp.unowned-conflict" and target.product is Product.GEMINI:
+                template = _GEMINI_UNOWNED_HINT
             message = template.format(names=", ".join(sorted(names)), destination=destination, target=target.name)
             checks.append(DoctorCheck(CheckLevel.ERROR, code, message, target.name))
     if not issues:
