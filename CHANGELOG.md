@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- A repository-local `verify-bridge` agent skill (`.agents/skills/verify-bridge`,
+  linked from `.claude/skills`) with a standard-library helper that runs the
+  CLI from this checkout against a throwaway catalog, state directory, and
+  target homes: validate, doctor, plan, apply, a no-op re-plan, and the
+  modified-copy and unmanaged-destination conflicts. It refuses to apply when
+  any configured path or planned destination falls outside its temporary root.
+  The helper is a contributor tool; Bridge runtime behavior does not change.
+
 ## [0.3.9] - 2026-12-08
 
 ### Added
