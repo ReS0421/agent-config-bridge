@@ -126,7 +126,7 @@ with `result: fail` at `plan-after-apply-is-noop`.
 
 ## Cleanup
 
-The helper removes its sandbox in `finally` and reports `sandbox_removed`. By
+The helper removes its sandbox in `finally`, including on SIGTERM, and reports `sandbox_removed`. By
 hand: `rm -rf "$S"` and confirm it is gone. Nothing outside `$S` and the
 evidence file changes.
 

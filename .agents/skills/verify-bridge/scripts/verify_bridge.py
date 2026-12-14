@@ -17,6 +17,7 @@ import argparse
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -155,10 +156,12 @@ class Sandbox:
             raise VerificationError(f"containment probe failed: {completed.stderr.strip()}")
         probe = json.loads(completed.stdout)
         outside = {key: value for key, value in probe["paths"].items() if not _inside(value, self.root)}
+        module = Path(probe["module"])
+        module_inside = _inside(module, SOURCE_ROOT)
         self.record(
             "containment",
-            not outside and _inside(probe["module"], SOURCE_ROOT),
-            module_under_test=str(Path(probe["module"]).relative_to(REPO_ROOT)),
+            not outside and module_inside,
+            module_under_test=str(module.relative_to(REPO_ROOT)) if module_inside else str(module),
             checked=sorted(probe["paths"]),
             outside=outside,
         )
@@ -299,6 +302,10 @@ def run(box: Sandbox, wrong_expectation: bool) -> None:
     )
 
 
+def _raise_interrupt(signum: int, frame: object) -> None:
+    raise KeyboardInterrupt(f"signal {signum}")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--evidence", required=True, type=Path, help="JSON evidence path outside the repository")
@@ -313,12 +320,13 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--evidence must be outside the repository")
 
     root = Path(tempfile.mkdtemp(prefix="verify-bridge-")).resolve()
+    signal.signal(signal.SIGTERM, _raise_interrupt)
     box = Sandbox(root)
     summary: dict[str, Any] = {"repository_source": "src", "python": sys.version.split()[0]}
     try:
         run(box, args.wrong_expectation)
         summary["result"] = "pass"
-    except (VerificationError, KeyError, TypeError, AttributeError, json.JSONDecodeError) as exc:
+    except (VerificationError, KeyError, TypeError, AttributeError, ValueError, json.JSONDecodeError) as exc:
         summary["result"] = "fail"
         summary["failure"] = f"{type(exc).__name__}: {exc}".replace(str(root), "<sandbox>")
     finally:
