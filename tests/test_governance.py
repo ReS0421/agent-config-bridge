@@ -23,7 +23,7 @@ from agent_config_bridge.governance import (
     run_governance,
     serialize_registry,
 )
-from agent_config_bridge.models import Platform
+from agent_config_bridge.models import Platform, Product
 from tests.conftest import make_catalog, make_config
 
 
@@ -1058,3 +1058,35 @@ def test_hooks_for_product_unions_same_product_targets(tmp_path: Path) -> None:
     assert resolved.hooks_for_target(cli_target) == ()
     # but the product union (what actually installs) includes the hook.
     assert [hook.name for hook in resolved.hooks_for_product(config, Product.CLAUDE_CODE)] == ["desktop-only"]
+
+
+def test_gemini_target_blocks_are_valid_and_gate_per_product(tmp_path: Path) -> None:
+    """A gemini [[targets]] block is not a GOV027 typo and matches only gemini targets."""
+
+    from agent_config_bridge.governance import resolve_inventory
+    from agent_config_bridge.models import Component
+
+    catalog = _required_catalog(tmp_path, "gemini-only")
+    _write(
+        catalog / "governance" / "gemini-only.toml",
+        _required_manifest(
+            "gemini-only",
+            targets='[[targets]]\nproduct = "gemini"\nplatform = "linux"\nsurfaces = ["cli"]\n',
+        ),
+    )
+    gemini_config = make_config(tmp_path, catalog, product=Product.GEMINI, components=frozenset({Component.HOOKS}))
+    codex_config = make_config(tmp_path, catalog, product=Product.CODEX)
+
+    report = run_governance(discover_catalog(gemini_config))
+    assert [finding for finding in report.findings if finding.code == "GOV027"] == []
+
+    gemini_names = [
+        skill.name
+        for skill in resolve_inventory(discover_catalog(gemini_config)).skills_for_target(gemini_config.targets[0])
+    ]
+    codex_names = [
+        skill.name
+        for skill in resolve_inventory(discover_catalog(codex_config)).skills_for_target(codex_config.targets[0])
+    ]
+    assert gemini_names == ["gemini-only"]
+    assert codex_names == []

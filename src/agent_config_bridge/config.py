@@ -20,7 +20,7 @@ from agent_config_bridge.models import (
     Surface,
     TargetConfig,
 )
-from agent_config_bridge.path_safety import paths_overlap
+from agent_config_bridge.path_safety import path_comparison_key, paths_overlap
 from agent_config_bridge.platforms import (
     SCHEDULER_PLATFORMS,
     current_platform,
@@ -30,6 +30,7 @@ from agent_config_bridge.platforms import (
 
 __all__ = ["ConfigError", "load_config"]
 
+_GEMINI_COMPONENTS = frozenset({Component.INSTRUCTIONS, Component.HOOKS, Component.MCP})
 _SCHEMA_VERSION = 1
 _TOP_LEVEL_KEYS = frozenset({"schema_version", "bridge", "targets"})
 _BRIDGE_KEYS = frozenset({"catalog", "state_dir", "link_mode", "components", "retention"})
@@ -230,19 +231,40 @@ def _parse_target(
         )
     else:
         config_home = default_config_home(product, user_home)
+    if product is Product.GEMINI:
+        windows = platform is Platform.WINDOWS
+        if path_comparison_key(config_home, windows=windows) != path_comparison_key(
+            default_config_home(product, user_home), windows=windows
+        ):
+            raise ConfigError(
+                f"{context}.config_home must be <user_home>/.gemini/config for a gemini target; "
+                "agy reads no other configuration home (isolate agy with a separate user_home)"
+            )
 
     executable = (
         _parse_path(target["executable"], f"{context}.executable", base=user_home) if "executable" in target else None
     )
 
-    if "components" in target:
+    inherited = "components" not in target
+    if inherited:
+        components = inherited_components
+    else:
         components = _parse_enum_set(
             target["components"],
             Component,
             f"{context}.components",
         )
-    else:
-        components = inherited_components
+    unsupported = components - _GEMINI_COMPONENTS
+    if product is Product.GEMINI and unsupported:
+        hint = (
+            f"; the value is inherited from bridge.components, so set {context}.components explicitly"
+            if inherited
+            else ""
+        )
+        raise ConfigError(
+            f"{context}.components selects {', '.join(sorted(c.value for c in unsupported))} for a gemini target; "
+            f"gemini targets support only hooks, instructions, and mcp{hint}"
+        )
 
     surfaces = _parse_enum_set(
         _required(target, "surfaces", context),
@@ -294,6 +316,8 @@ def _validate_target_destinations(targets: tuple[TargetConfig, ...]) -> None:
         config_homes.append((target, target.config_home))
 
         skill_root = _skill_root(target)
+        if skill_root is None:
+            continue
         for previous_target, previous_root in skill_destinations:
             if _paths_overlap(
                 skill_root,
@@ -364,36 +388,14 @@ def _validate_bridge_path_isolation(
             continue
         skill_root = _skill_root(target)
         target_context = f"target {target.name!r}"
-        for bridge_path, bridge_platform, bridge_context, target_path, target_path_context in (
-            (
-                state_dir,
-                host_platform,
-                "bridge.state_dir",
-                target.config_home,
-                f"{target_context} config_home",
-            ),
-            (
-                state_dir,
-                host_platform,
-                "bridge.state_dir",
-                skill_root,
-                f"{target_context} Skill root",
-            ),
-            (
-                catalog,
-                host_platform,
-                "bridge.catalog",
-                target.config_home,
-                f"{target_context} config_home",
-            ),
-            (
-                catalog,
-                host_platform,
-                "bridge.catalog",
-                skill_root,
-                f"{target_context} Skill root",
-            ),
-        ):
+        checks: list[tuple[Path, Platform, str, Path, str]] = []
+        for bridge_path, bridge_context in ((state_dir, "bridge.state_dir"), (catalog, "bridge.catalog")):
+            checks.append(
+                (bridge_path, host_platform, bridge_context, target.config_home, f"{target_context} config_home")
+            )
+            if skill_root is not None:
+                checks.append((bridge_path, host_platform, bridge_context, skill_root, f"{target_context} Skill root"))
+        for bridge_path, bridge_platform, bridge_context, target_path, target_path_context in checks:
             _reject_path_overlap(
                 bridge_path,
                 bridge_platform,
@@ -404,9 +406,13 @@ def _validate_bridge_path_isolation(
             )
 
 
-def _skill_root(target: TargetConfig) -> Path:
+def _skill_root(target: TargetConfig) -> Path | None:
+    """Return the Skill root, or None for a product without one (gemini)."""
+
     if target.product is Product.CODEX:
         return target.user_home / ".agents" / "skills"
+    if target.product is Product.GEMINI:
+        return None
     return target.config_home / "skills"
 
 

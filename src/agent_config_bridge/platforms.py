@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
-from collections.abc import MutableMapping
+from collections.abc import Mapping, MutableMapping
 from pathlib import Path
 
 from agent_config_bridge.models import Platform, Product, TargetConfig
@@ -15,6 +15,7 @@ __all__ = [
     "UnsupportedPlatformError",
     "current_platform",
     "default_config_home",
+    "product_command",
     "product_home_environment",
     "product_home_environment_unsets",
     "resolve_platform",
@@ -24,6 +25,20 @@ __all__ = [
 # Target platforms with a host scheduler backend for Schedules. macOS has no
 # launchd backend, so a macOS target cannot select the schedules component.
 SCHEDULER_PLATFORMS = frozenset({Platform.LINUX, Platform.WINDOWS})
+
+
+_PRODUCT_COMMANDS: Mapping[Product, str] = {
+    Product.CODEX: "codex",
+    Product.CLAUDE_CODE: "claude",
+    Product.GEMINI: "agy",
+}
+
+
+_DEFAULT_CONFIG_HOME_PARTS: Mapping[Product, tuple[str, ...]] = {
+    Product.CODEX: (".codex",),
+    Product.CLAUDE_CODE: (".claude",),
+    Product.GEMINI: (".gemini", "config"),
+}
 
 
 class UnsupportedPlatformError(RuntimeError):
@@ -55,8 +70,12 @@ def resolve_platform(platform: Platform) -> Platform:
 
 def default_config_home(product: Product, user_home: Path) -> Path:
     """Return the absolute default configuration home for a product."""
-    directory = ".codex" if product is Product.CODEX else ".claude"
-    return Path(os.path.abspath(user_home / directory))
+    return Path(os.path.abspath(user_home.joinpath(*_DEFAULT_CONFIG_HOME_PARTS[product])))
+
+
+def product_command(product: Product) -> str:
+    """Return the CLI command name for a product."""
+    return _PRODUCT_COMMANDS[product]
 
 
 def product_home_environment(target: TargetConfig) -> tuple[tuple[str, str], ...]:
@@ -66,10 +85,14 @@ def product_home_environment(target: TargetConfig) -> tuple[tuple[str, str], ...
     than beneath it. Setting ``CLAUDE_CONFIG_DIR`` to that default directory
     would therefore select a different nested profile. Codex does not have
     that split layout, so its target home remains explicit for every command.
+    Antigravity (``agy``) documents no config-home environment variable, so a
+    gemini target never sets one.
     """
 
     if target.product is Product.CODEX:
         return (("CODEX_HOME", str(target.config_home)),)
+    if target.product is not Product.CLAUDE_CODE:
+        return ()
 
     windows = target.platform is Platform.WINDOWS
     default_home = default_config_home(target.product, target.user_home)

@@ -33,7 +33,7 @@ from agent_config_bridge.planner import (
     plan_claude_mcp,
     plan_codex_mcp,
 )
-from agent_config_bridge.platforms import current_platform, scope_product_home_environment
+from agent_config_bridge.platforms import current_platform, product_command, scope_product_home_environment
 from agent_config_bridge.provenance import ROOT_MARKER_FILENAME, read_skill_root_marker
 from agent_config_bridge.scheduler_registration import SchedulerRegistrationError, validate_vendor_executable
 from agent_config_bridge.settings import SettingDisposition, SettingIssue, SettingsError, safe_key
@@ -411,7 +411,7 @@ def _target_mcp_checks(
 def _executable_check(target: TargetConfig) -> DoctorCheck:
     """Validate and version-probe the exact product launcher a target selects."""
 
-    command = "codex" if target.product is Product.CODEX else "claude"
+    command = product_command(target.product)
     explicit = target.executable is not None
     candidate = target.executable
     if candidate is None:
@@ -504,7 +504,7 @@ def _marketplace_preflight_check(
 ) -> DoctorCheck:
     """Verify marketplace schema and ownership without mutating product state."""
 
-    command = "codex" if target.product is Product.CODEX else "claude"
+    command = product_command(target.product)
     executables = {item.argv[0] for item in commands}
     if len(executables) > 1:
         return DoctorCheck(
@@ -688,6 +688,8 @@ def _skill_provenance_check(target: TargetConfig, inventory: CatalogInventory) -
     """
 
     root = skill_root_for_target(target)
+    if root is None:
+        return None
     has_skills = bool(inventory.skills)
     if not root.is_dir():
         if not has_skills:
@@ -753,6 +755,8 @@ def _skill_discovery_root_redirect_check(target: TargetConfig) -> DoctorCheck | 
     """
 
     root = skill_root_for_target(target)
+    if root is None:
+        return None
     absolute_root = Path(os.path.abspath(root))
     redirected_components: list[Path] = []
     for candidate in reversed((absolute_root, *absolute_root.parents)):

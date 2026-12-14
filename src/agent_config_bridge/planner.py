@@ -41,6 +41,7 @@ from agent_config_bridge.models import BridgeConfig, Component, LinkMode, Platfo
 from agent_config_bridge.path_safety import path_comparison_key, paths_overlap, read_symlink_target
 from agent_config_bridge.platforms import (
     current_platform,
+    product_command,
     product_home_environment,
     product_home_environment_unsets,
 )
@@ -311,27 +312,30 @@ def build_plan(
                     )
                 )
 
-        settings_state = read_settings_state(config, target)
-        settings_destination = _settings_destination(target)
-        desired_settings = (
-            build_settings_patch(target.product, settings_fragments) if Component.SETTINGS in target.components else ()
-        )
-        previous_settings = _owned_settings(settings_state)
-        settings_plan = plan_settings_patch(
-            target.product,
-            settings_destination,
-            desired_settings,
-            previous_settings,
-        )
-        if settings_plan.changes:
-            actions.append(_settings_action(target, inventory, settings_plan))
-        if Component.SETTINGS in target.components:
-            for fragment in settings_fragments:
-                if fragment.product is target.product:
-                    reviews.append(
-                        f"{target.name}: settings fragment {fragment.path} manages "
-                        f"{len(fragment.leaves)} explicit leaf values in {settings_destination}"
-                    )
+        if target.product is not Product.GEMINI:
+            settings_state = read_settings_state(config, target)
+            settings_destination = _settings_destination(target)
+            desired_settings = (
+                build_settings_patch(target.product, settings_fragments)
+                if Component.SETTINGS in target.components
+                else ()
+            )
+            previous_settings = _owned_settings(settings_state)
+            settings_plan = plan_settings_patch(
+                target.product,
+                settings_destination,
+                desired_settings,
+                previous_settings,
+            )
+            if settings_plan.changes:
+                actions.append(_settings_action(target, inventory, settings_plan))
+            if Component.SETTINGS in target.components:
+                for fragment in settings_fragments:
+                    if fragment.product is target.product:
+                        reviews.append(
+                            f"{target.name}: settings fragment {fragment.path} manages "
+                            f"{len(fragment.leaves)} explicit leaf values in {settings_destination}"
+                        )
 
         target_mcp_servers = desired_mcp_servers(target, resolved, mcp_catalog)
         if target.product is Product.CODEX:
@@ -347,16 +351,19 @@ def build_plan(
                 f"{target.name}: removing mcp_servers.{name} also deletes its tools approvals ({count})"
                 for name, count in codex_mcp_removed_approvals(codex_mcp_plan).items()
             )
-        elif target.platform is host_platform:
-            claude_mcp_plan = plan_claude_mcp(config, target, target_mcp_servers)
-            if claude_mcp_plan is not None:
-                actions.append(_claude_mcp_action(target, inventory, claude_mcp_plan))
-                mcp_commands.extend(_claude_mcp_hints(target, claude_mcp_plan))
-        elif target_mcp_servers or read_claude_mcp_ownership(config, target):
-            warnings.append(
-                f"{target.name}: Claude Code MCP registration is omitted on this {host_platform.value} host; "
-                f"run plan/register from the configured {target.platform.value} platform"
-            )
+        elif target.product is Product.CLAUDE_CODE:
+            if target.platform is host_platform:
+                claude_mcp_plan = plan_claude_mcp(config, target, target_mcp_servers)
+                if claude_mcp_plan is not None:
+                    actions.append(_claude_mcp_action(target, inventory, claude_mcp_plan))
+                    mcp_commands.extend(_claude_mcp_hints(target, claude_mcp_plan))
+            elif target_mcp_servers or read_claude_mcp_ownership(config, target):
+                warnings.append(
+                    f"{target.name}: Claude Code MCP registration is omitted on this {host_platform.value} host; "
+                    f"run plan/register from the configured {target.platform.value} platform"
+                )
+        elif target_mcp_servers:
+            raise McpError(f"{target.name}: MCP delivery to gemini targets is not available in this build")
         reviews.extend(server_review(server, target) for server in target_mcp_servers)
 
         published_schedules = schedule_publish_path(config, target)
@@ -456,7 +463,13 @@ def build_plan(
 
 
 def _skill_destination(target: TargetConfig) -> Path:
-    return skill_root_for_target(target)
+    root = skill_root_for_target(target)
+    if root is None:
+        raise BridgeStateError(
+            f"target {target.name!r} has no Skill root; restore the previous product and reconcile "
+            "with components=[] before switching this target to gemini"
+        )
+    return root
 
 
 def _settings_destination(target: TargetConfig) -> Path:
@@ -775,6 +788,8 @@ def _validate_skill_root_reservations(
     reservations: list[tuple[TargetConfig, Path, tuple[SkillStateEntry, ...]]] = []
     for target in targets:
         previous_skills = previous_skills_by_target[target.name]
+        if skill_root_for_target(target) is None:
+            continue
         destination = _skill_destination(target)
         for reserved_target, reserved_destination, reserved_skills in reservations:
             if not _paths_overlap_for_targets(
@@ -1729,11 +1744,7 @@ def _registration_hints(
         if not selected_names and not removed_names:
             continue
 
-        executable = (
-            str(target.executable)
-            if target.executable is not None
-            else ("codex" if target.product is Product.CODEX else "claude")
-        )
+        executable = str(target.executable) if target.executable is not None else product_command(target.product)
         environment = product_home_environment(target)
         environment_unsets = product_home_environment_unsets(target)
 

@@ -785,11 +785,17 @@ def effective_link_mode(mode: LinkMode, platform: Platform) -> LinkMode:
     return LinkMode.COPY if platform is Platform.WINDOWS else LinkMode.SYMLINK
 
 
-def skill_root_for_target(target: TargetConfig) -> Path:
-    """Return the standalone Skill discovery root one target deploys into."""
+def skill_root_for_target(target: TargetConfig) -> Path | None:
+    """Return the standalone Skill discovery root one target deploys into.
+
+    A gemini target has no Skill root: agy reads the Codex ``~/.agents/skills``
+    projection instead.
+    """
 
     if target.product is Product.CODEX:
         return target.user_home / ".agents" / "skills"
+    if target.product is Product.GEMINI:
+        return None
     return target.config_home / "skills"
 
 
@@ -833,6 +839,11 @@ def find_orphaned_target_states(config: BridgeConfig) -> tuple[str, ...]:
 
 def _skill_identity(target: TargetConfig) -> dict[str, str]:
     skill_root = skill_root_for_target(target)
+    if skill_root is None:
+        raise BridgeStateError(
+            f"target {target.name!r} has no Skill root; restore the previous product and reconcile "
+            "with components=[] before switching this target to gemini"
+        )
     return {
         "product": target.product.value,
         "platform": target.platform.value,

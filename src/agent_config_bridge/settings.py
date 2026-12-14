@@ -66,6 +66,11 @@ _PRODUCT_FRAGMENT = {
     Product.CODEX: ("codex", "config.toml"),
     Product.CLAUDE_CODE: ("claude-code", "settings.json"),
 }
+_DESTINATION_NAMES: Mapping[Product, str] = {
+    Product.CODEX: "config.toml",
+    Product.CLAUDE_CODE: "settings.json",
+    Product.GEMINI: "mcp_config.json",
+}
 _MISSING = object()
 CODEX_MCP_SERVERS_IN_SETTINGS = (
     "Codex settings fragment must not declare mcp_servers; declare MCP servers under catalog/mcp"
@@ -260,8 +265,7 @@ def discover_settings_fragments(catalog_root: Path) -> tuple[SettingsFragment, .
             )
 
         bundle_fragments = 0
-        for product in Product:
-            directory_name, filename = _PRODUCT_FRAGMENT[product]
+        for product, (directory_name, filename) in _PRODUCT_FRAGMENT.items():
             product_root = bundle_path / directory_name
             if not os.path.lexists(product_root):
                 continue
@@ -1264,7 +1268,7 @@ def _validate_absolute_normalized_path(path: Path) -> None:
 
 def _validate_destination_name(product: Product, destination: Path) -> None:
     _validate_absolute_normalized_path(destination)
-    expected = _PRODUCT_FRAGMENT[product][1]
+    expected = _DESTINATION_NAMES[product]
     if destination.name != expected:
         raise SettingsError(f"{product.value} settings destination must be named {expected!r}: {destination}")
 

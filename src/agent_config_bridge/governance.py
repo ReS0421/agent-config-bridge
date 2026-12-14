@@ -232,7 +232,7 @@ class ResolvedInventory:
         return tuple(artifact for artifact in artifacts if artifact.name in desired)
 
 
-_TARGET_PRODUCTS = frozenset({"codex", "claude-code"})
+_TARGET_PRODUCTS = frozenset({"codex", "claude-code", "gemini"})
 _TARGET_PLATFORMS = frozenset({"linux", "windows", "macos"})
 _TARGET_SURFACES = frozenset({"cli", "desktop"})
 

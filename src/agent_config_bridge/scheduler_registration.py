@@ -8,8 +8,8 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from agent_config_bridge.catalog import CatalogInventory
-from agent_config_bridge.models import BridgeConfig, Component, Platform, Product, TargetConfig
-from agent_config_bridge.platforms import SCHEDULER_PLATFORMS
+from agent_config_bridge.models import BridgeConfig, Component, Platform, TargetConfig
+from agent_config_bridge.platforms import SCHEDULER_PLATFORMS, product_command
 from agent_config_bridge.schedule_store import schedule_set_is_current
 from agent_config_bridge.scheduler_backends import (
     HeartbeatSpec,
@@ -87,7 +87,7 @@ def resolve_agentbridge_executable() -> Path:
 def resolve_vendor_executable(target: TargetConfig) -> Path:
     """Resolve the target product CLI to a host-native absolute executable."""
 
-    command = "codex" if target.product is Product.CODEX else "claude"
+    command = product_command(target.product)
     if target.executable is not None:
         return validate_vendor_executable(target, target.executable)
     resolved = _find_executable_on_path(command, windows=target.platform is Platform.WINDOWS)
@@ -101,7 +101,7 @@ def resolve_vendor_executable(target: TargetConfig) -> Path:
 def validate_vendor_executable(target: TargetConfig, executable: Path) -> Path:
     """Validate and physically resolve an explicit product CLI executable."""
 
-    command = "codex" if target.product is Product.CODEX else "claude"
+    command = product_command(target.product)
     if not executable.is_absolute():
         raise SchedulerRegistrationError(f"{command} executable must be absolute: {executable}")
     if any(character in os.fspath(executable) for character in ("\x00", "\r", "\n")):
