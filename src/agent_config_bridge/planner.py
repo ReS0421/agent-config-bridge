@@ -1645,6 +1645,11 @@ def _plan_gemini_hook_plugin(
         return conflict(base, "managed copy was modified after installation")
     if installed == digest:
         return replace(base, disposition=Disposition.NOOP, detail="Antigravity hook plugin is already current"), reviews
+    installed_version = _installed_gemini_plugin_version(destination)
+    if installed_version is None:
+        return conflict(base, "installed hook plugin.json is missing or unreadable; cannot verify the version bump")
+    if installed_version == inventory.hook_version:
+        return conflict(base, "hook plugin content changed without a catalog/hooks/.version bump")
     return (
         replace(
             base,
@@ -1653,6 +1658,30 @@ def _plan_gemini_hook_plugin(
         ),
         reviews,
     )
+
+
+_GEMINI_PLUGIN_JSON_MAX_BYTES = 65_536
+
+
+def _installed_gemini_plugin_version(destination: Path) -> str | None:
+    """Read the installed plugin.json version; None when it is absent, linked, oversized, or malformed."""
+
+    manifest = destination / "plugin.json"
+    try:
+        status = manifest.lstat()
+        if not stat.S_ISREG(status.st_mode) or getattr(status, "st_file_attributes", 0) & getattr(
+            stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0
+        ):
+            return None
+        with manifest.open("rb") as handle:
+            data = handle.read(_GEMINI_PLUGIN_JSON_MAX_BYTES + 1)
+        if len(data) > _GEMINI_PLUGIN_JSON_MAX_BYTES:
+            return None
+        payload = json.loads(data.decode("utf-8"))
+    except (OSError, ValueError):
+        return None
+    version = payload.get("version") if isinstance(payload, dict) else None
+    return version if isinstance(version, str) and version else None
 
 
 def _unsupported_directory(path: Path) -> bool:

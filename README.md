@@ -455,12 +455,19 @@ hooks/<hook>/gemini/hooks.json     # regular file: {"<hook>": {"<Event>": [handl
 hooks/<hook>/gemini/scripts/       # optional; must be a real directory
 ```
 
+Scripts install at
+`<config_home>/plugins/agent-config-bridge-hooks/scripts/<hook>/<file>`.
+
 The document has exactly one group, named after the hook. Its events come from
 the six documented agy events (`SessionStart`, `PreToolUse`, `PostToolUse`,
 `PreInvocation`, `PostInvocation`, `Stop`). Handlers are `command` handlers
 with only `type`, `command`, and a finite positive `timeout`. Commands must
 not use a plugin-root variable (agy is not documented to set one) or contain
-control characters; use absolute or `$HOME`-based paths. The agy format is
+control characters. agy's working directory is the workspace, so commands must
+use absolute or `$HOME`-based paths such as
+`$HOME/.gemini/config/plugins/agent-config-bridge-hooks/scripts/<hook>/<file>`
+(stable because `config_home` is fixed) and call an interpreter explicitly
+(`sh`, `python3`), since the plugin digest does not cover file modes. The agy format is
 not the Codex or Claude Code hook format and is never derived from it.
 
 An MCP manifest that declares `env_vars` or `bearer_token_env_var` cannot

@@ -41,6 +41,9 @@ _SEMVER = re.compile(
 _HOOK_PLUGIN_NAME = "agent-config-bridge-hooks"
 _MANAGED_MARKER = ".agent-config-bridge.json"
 _INSTRUCTION_ROOT_MARKER = "AGENTBRIDGE-MANAGED.json"
+# agy demotes a GEMINI.md above this size to an on-demand pointer (ADR-0010 verification item 3).
+_GEMINI_MD_MAX_BYTES = 24_000
+
 # ADR-5 decision 2: instructions deploy to overlay-relative paths under a
 # product config_home, gated by this per-product destination allowlist so the
 # component cannot become an arbitrary config-home file writer.
@@ -472,6 +475,8 @@ def _validate_instructions(path: Path) -> None:
                 declared_codex_profiles=declared_codex_profiles,
             )
             _validate_instruction_content(file)
+            if overlay.name == "gemini" and relative.as_posix() == "GEMINI.md":
+                _validate_gemini_md_size(path.name, file)
 
 
 def _validate_instruction_destination(
@@ -527,6 +532,16 @@ def _validate_instruction_content(file: Path) -> None:
         raise CatalogError(f"instruction file must be valid UTF-8: {file}: {exc}") from exc
     if not text.strip():
         raise CatalogError(f"instruction file must not be empty: {file}")
+
+
+def _validate_gemini_md_size(bundle: str, file: Path) -> None:
+    size = file.stat().st_size
+    if size > _GEMINI_MD_MAX_BYTES:
+        raise CatalogError(
+            f"instruction bundle {bundle!r} gemini/GEMINI.md is {size:,} bytes, over the "
+            f"{_GEMINI_MD_MAX_BYTES:,} bytes limit; agy demotes larger files to an on-demand pointer "
+            f"and would silently drop always-on policy: {file}"
+        )
 
 
 def _validate_instruction_collisions(instructions: tuple[Artifact, ...]) -> None:

@@ -38,6 +38,21 @@ def test_catalog_accepts_gemini_md(tmp_path: Path) -> None:
     discover_catalog(_config(tmp_path, catalog))
 
 
+def test_catalog_rejects_oversized_gemini_md(tmp_path: Path) -> None:
+    catalog = make_catalog(tmp_path / "catalog", skills=())
+    _bundle(catalog, {"gemini/GEMINI.md": "a" * 24_001})
+
+    with pytest.raises(CatalogError, match=r"policy.*24,000 bytes|24,000 bytes.*policy"):
+        discover_catalog(_config(tmp_path, catalog))
+
+
+def test_catalog_accepts_gemini_md_at_the_limit(tmp_path: Path) -> None:
+    catalog = make_catalog(tmp_path / "catalog", skills=())
+    _bundle(catalog, {"gemini/GEMINI.md": "a" * 24_000})
+
+    discover_catalog(_config(tmp_path, catalog))
+
+
 @pytest.mark.parametrize("relative", ["gemini/AGENTS.md", "gemini/rules/x.md", "gemini/agents/x.md"])
 def test_catalog_rejects_other_gemini_destinations(tmp_path: Path, relative: str) -> None:
     catalog = make_catalog(tmp_path / "catalog", skills=())

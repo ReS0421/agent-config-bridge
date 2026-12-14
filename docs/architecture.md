@@ -411,12 +411,12 @@ gemini (`mcpServers` in `<config_home>/mcp_config.json`, unowned `disabled`)
 share one engine. A gemini `disabled` leaf is ignored while the server is
 declared and removed with the table, as Codex `tools` are.
 
-The products keep their native writers (gemini follows the Codex row, with
-`serverUrl` or `command`/`args` leaves):
+The products keep their native writers (gemini has its own row below):
 
 | Product | Delivered by | Desired shape | Ownership |
 | --- | --- | --- | --- |
 | Codex | `apply` | owned leaves `mcp_servers.<name>.{command,args,env_vars}` or `{url,bearer_token_env_var}` in `<config_home>/config.toml`; empty lists are omitted | `mcp_leaves` and `created_containers` in `targets/<target>/mcp.json`, separate from Settings |
+| Gemini (Antigravity CLI) | `apply` | owned leaves `mcpServers.<name>.{command,args}` or `{serverUrl}` in `<config_home>/mcp_config.json`; unowned `disabled` | `mcp_leaves` and `created_containers` in `targets/<target>/mcp.json`, separate from Settings |
 | Claude Code | `register` | `claude mcp add-json --scope user <name> <json>`; an update is `remove` then `add-json`; a deselection is `remove` | `claude_servers` (name → spec digest) in `targets/<target>/mcp.json`; `plugins.json` holds no MCP data |
 
 Codex leaves use the Settings owned-leaf engine with source IDs `mcp/<name>`, so

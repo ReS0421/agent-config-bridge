@@ -91,7 +91,6 @@ database.
 | Codex Desktop       | Native PowerShell or WSL2 agent mode                   | No native Linux Desktop target documented | WSL2 agent mode uses a Linux target                       | Uses the active Codex environment                                   |
 | Claude Code CLI     | Targeted                                               | Targeted                                  | Targeted as a separate Linux home                         | Custom `CLAUDE_CONFIG_DIR` is modeled through `config_home`         |
 | Claude Code Desktop | Local sessions targeted; SSH is a separate remote home | Linux beta Local sessions targeted        | Desktop WSL sessions exist, but Plugins are not available | Plugins are available in Local/SSH, not Remote (cloud)/WSL sessions |
-
 | Antigravity CLI (`agy`, `gemini`) | Targeted for Instructions, Hooks, MCP; Windows hook shell unverified | Targeted | Targeted as a separate Linux home | Target-local plugin directory under `<config_home>/plugins/`; no registration |
 
 Codex Desktop for Windows can use native PowerShell or a WSL2 agent environment.
@@ -432,8 +431,27 @@ only, finite positive timeout, no plugin-root variable, no control characters;
 `gemini/scripts` must be a real directory and `gemini/hooks.json` a regular
 file). The selected artifacts are merged into the target-local plugin
 `<config_home>/plugins/agent-config-bridge-hooks/`, versioned by
-`catalog/hooks/.version`. There is no product registration and no marketplace
-preflight; `settings.json` hook checks are skipped for gemini.
+`catalog/hooks/.version`: when the rendered content differs from an owned
+installed plugin whose `plugin.json` `version` still equals that file, `plan`
+reports a conflict ("hook plugin content changed without a catalog/hooks/.version
+bump"); an unreadable installed `plugin.json` (bounded, `lstat`-checked) is also
+a conflict. A version bump makes the change an update. There is no product
+registration and no marketplace preflight; `settings.json` hook checks are
+skipped for gemini.
+
+Scripts install at
+`<config_home>/plugins/agent-config-bridge-hooks/scripts/<hook>/<file>`. agy sets
+no plugin-root variable and runs commands with the workspace as the working
+directory, so commands must use an absolute or `$HOME`-based path, for example
+`$HOME/.gemini/config/plugins/agent-config-bridge-hooks/scripts/<hook>/<file>`
+(stable because `config_home` is fixed), and must call an interpreter
+explicitly (`sh`, `python3`): the tree digest does not cover file modes, so an
+executable bit is not guaranteed.
+
+In governance audit mode, a gemini-only hook (only `gemini/hooks.json`) makes
+the Codex and Claude Code hook targets fail the plan, and adding a gemini hooks
+target requires every selected hook to ship `gemini/hooks.json`. Use
+required-mode governance with per-target hook selection for mixed catalogs.
 
 Ownership requires both the provenance marker in the plugin directory and
 `state/targets/<target>/hook-plugin.json`. An unmarked directory, a foreign
@@ -443,11 +461,12 @@ planned digest, re-checks `plugins/` before writing, and removes interrupted
 staging directories only when `plugins/` is safe. The tree digest covers file
 names and bytes, not modes (as for Skills). Replaced or removed copies are
 backed up under `state_dir/backups/<target>/`, which retention excludes from
-pruning.
+pruning; these hook-plugin backups are never pruned, so they grow by one copy
+per update.
 
-The Bridge never reads or writes `<config_home>/hooks.json`, where Orca keeps
-its `orca-status` group. `doctor` reports only whether that group exists
-(bounded read, `O_NOFOLLOW`/`O_NONBLOCK`) and never its values. Changing an
+The Bridge never writes `<config_home>/hooks.json`, where Orca keeps its
+`orca-status` group, and reads it only in `doctor` (bounded, presence of
+`orca-status` only, `O_NOFOLLOW`/`O_NONBLOCK`), never its values. Changing an
 existing target name to or from `gemini` fails closed with the "restore the
 previous target identity" error.
 
@@ -609,6 +628,10 @@ reconcile it to empty.
   Linux beta Local sessions, but unavailable in Remote (cloud) and WSL sessions.
 - Product cloud state, organization-managed Plugins, and managed policy layers
   are not writable local bridge targets.
+- In governance audit mode a gemini-only hook fails the Codex and Claude Code
+  hook targets, and a gemini hooks target requires every selected hook to ship
+  `gemini/hooks.json`; prefer required-mode governance with per-target
+  selection.
 - `gemini` targets have no `settings` (agy's `antigravity-cli/settings.json` is
   never written), no `skills` component (Skills arrive through a Codex target's
   `~/.agents/skills`), and no check that agy has the hook plugin enabled.

@@ -468,9 +468,64 @@ def test_owned_plugin_noop_drift_and_update(tmp_path: Path) -> None:
     changed = _valid("alpha")
     changed["alpha"]["SessionStart"][0]["timeout"] = 9  # type: ignore[index]
     document.write_text(json.dumps(changed), encoding="utf-8")
+    (inventory.root / "hooks" / ".version").write_text("0.2.0\n", encoding="utf-8")
     (action,) = _hook_actions(build_plan(config, discover_catalog(config)))
     assert action.disposition is Disposition.UPDATE
     assert action.link_mode is LinkMode.COPY
+
+
+def _change_alpha(inventory) -> None:
+    changed = _valid("alpha")
+    changed["alpha"]["SessionStart"][0]["timeout"] = 9  # type: ignore[index]
+    (inventory.root / "hooks" / "alpha" / "gemini" / "hooks.json").write_text(json.dumps(changed), encoding="utf-8")
+
+
+def test_changed_content_without_version_bump_is_conflict(tmp_path: Path) -> None:
+    config, inventory = _plan_config(tmp_path)
+    _own(config, inventory)
+    _change_alpha(inventory)
+
+    (action,) = _hook_actions(build_plan(config, discover_catalog(config)))
+    assert action.disposition is Disposition.CONFLICT
+    assert action.detail == "hook plugin content changed without a catalog/hooks/.version bump"
+
+
+def test_changed_content_with_version_bump_updates(tmp_path: Path) -> None:
+    config, inventory = _plan_config(tmp_path)
+    _own(config, inventory)
+    _change_alpha(inventory)
+    (inventory.root / "hooks" / ".version").write_text("0.2.0\n", encoding="utf-8")
+
+    (action,) = _hook_actions(build_plan(config, discover_catalog(config)))
+    assert action.disposition is Disposition.UPDATE
+
+
+@pytest.mark.parametrize("kind", ["missing", "garbage", "symlink", "oversized"])
+def test_unreadable_installed_plugin_json_is_conflict_on_change(tmp_path: Path, kind: str) -> None:
+    config, inventory = _plan_config(tmp_path)
+    destination = _own(config, inventory)
+    plugin_json = destination / "plugin.json"
+    # Rewrite plugin.json, then re-seal the marker so only the version rule can object.
+    if kind == "missing":
+        plugin_json.unlink()
+    elif kind == "garbage":
+        plugin_json.write_text("{nope", encoding="utf-8")
+    elif kind == "oversized":
+        plugin_json.write_text('{"version": "' + "9" * 100_000 + '"}', encoding="utf-8")
+    else:
+        plugin_json.unlink()
+        other = tmp_path / "other.json"
+        other.write_text('{"version": "0.2.0"}', encoding="utf-8")
+        try:
+            plugin_json.symlink_to(other)
+        except OSError as exc:  # pragma: no cover - platform without symlinks
+            pytest.skip(f"symlinks unavailable: {exc}")
+    _write_marker(destination, tree_digest(destination, ignore_bytecode_caches=True))
+    _change_alpha(inventory)
+
+    (action,) = _hook_actions(build_plan(config, discover_catalog(config)))
+    assert action.disposition is Disposition.CONFLICT
+    assert "plugin.json" in action.detail
 
 
 def test_deselected_plugin_removal_and_foreign_directory(tmp_path: Path) -> None:
@@ -955,6 +1010,23 @@ def test_apply_removes_deselected_plugin(tmp_path: Path) -> None:
     assert read_hook_plugin_state(config, config.targets[0]) is None
     backups = list((config.state_dir / "backups" / config.targets[0].name / GEMINI_HOOK_PLUGIN_NAME).iterdir())
     assert len(backups) == 1
+
+
+def test_apply_removal_refuses_symlinked_plugins_parent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config, inventory = _plan_config(tmp_path)
+    _apply(config, inventory)
+    deselected = _deselected(config)
+    plan = build_plan(deselected, inventory)
+    plugins = config.targets[0].config_home / "plugins"
+    outside = tmp_path / "outside"
+    shutil.move(str(plugins), str(outside))
+    _symlink_to(plugins, outside)
+    # The swap happens after the fresh-plan check passed; model that race by pinning the fresh plan.
+    monkeypatch.setattr(applier_module, "build_plan", lambda *args, **kwargs: plan)
+
+    with pytest.raises(ApplyError, match="plugins parent"):
+        apply_plan(deselected, inventory, plan)
+    assert (outside / GEMINI_HOOK_PLUGIN_NAME).exists()
 
 
 def test_create_checkpoints_state_before_copy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

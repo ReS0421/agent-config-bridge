@@ -845,9 +845,12 @@ def _hook_feature_checks(target: str, product: Product, config_home: Path) -> tu
     if product is Product.GEMINI:
         return (
             DoctorCheck(
-                CheckLevel.OK,
+                CheckLevel.INFO,
                 "hooks.enabled",
-                f"agy loads plugins from {config_home / 'plugins'} without registration",
+                (
+                    f"agy loads plugins from {config_home / 'plugins'} without registration; "
+                    "whether agy has the plugin enabled is not verified"
+                ),
                 target,
             ),
         )

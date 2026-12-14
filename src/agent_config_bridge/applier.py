@@ -30,6 +30,7 @@ from agent_config_bridge.instructions import (
 )
 from agent_config_bridge.mcp import discover_mcp_servers, mcp_leaves_digest
 from agent_config_bridge.models import BridgeConfig, Component, LinkMode, Platform, Product, TargetConfig
+from agent_config_bridge.path_safety import is_directory_reparse_point
 from agent_config_bridge.planner import (
     Action,
     Disposition,
@@ -473,6 +474,12 @@ def apply_plan(config: BridgeConfig, inventory: CatalogInventory, plan: SyncPlan
                     ),
                 )
             else:
+                if (
+                    action.component is Component.HOOKS
+                    and target.product is Product.GEMINI
+                    and not _gemini_plugins_parent_is_safe(target)
+                ):
+                    raise ApplyError(f"plugins parent changed to an unsupported type after planning: {action.target}")
                 backup = apply_remove(
                     action.destination,
                     mode=action.link_mode,
@@ -618,7 +625,8 @@ def _apply_gemini_hook_plugin(
 
     if target.product is not Product.GEMINI:
         raise ApplyError(f"hooks copy action is only valid for gemini targets: {action.target}")
-    assert action.source_id is not None
+    if action.source_id is None:
+        raise ApplyError(f"hooks copy action is missing ownership data: {action.target}")
     previous_state = read_hook_plugin_state(config, target)
     creating = action.disposition is Disposition.CREATE
     if creating:
@@ -666,7 +674,7 @@ def _remove_staging_directories(destination: Path) -> None:
         candidate = destination.parent / name
         if candidate == destination or staging_name.fullmatch(name) is None:
             continue
-        if candidate.is_symlink() or not candidate.is_dir():
+        if candidate.is_symlink() or not candidate.is_dir() or is_directory_reparse_point(candidate):
             continue
         shutil.rmtree(candidate, ignore_errors=True)
 

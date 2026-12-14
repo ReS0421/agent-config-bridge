@@ -110,6 +110,9 @@ is 9.6 KB, well inside the 24 KB per-file limit.
    `<user_home>/.gemini/GEMINI.md` and `<config_home>/AGENTS.md` are never
    written. `doctor` warns when `<config_home>/AGENTS.md` is non-empty,
    because agy loads it as always-on policy next to the owned `GEMINI.md`.
+   Catalog validation rejects a `gemini/GEMINI.md` larger than 24,000 bytes,
+   because agy demotes larger files to an on-demand pointer, which would
+   silently drop always-on policy.
 3. **Hooks.** agy hook documents come only from each hook artifact's
    `gemini/hooks.json`, written in agy's own schema: one group key with agy
    event names. `common/` and the other products' documents are never
@@ -117,8 +120,13 @@ is 9.6 KB, well inside the 24 KB per-file limit.
    translations. Commands use absolute or `$HOME`-based paths, because agy is
    not documented to set a plugin-root variable. The renderer merges every
    selected artifact into one product plugin, `agent-config-bridge-hooks`,
-   which is versioned by `catalog/hooks/.version` like the other two products
-   (ADR-0003).
+   which is versioned by `catalog/hooks/.version` (ADR-0003). The rule is
+   enforced in `plan`: when an owned installed plugin's digest differs from
+   the newly rendered digest and its `plugin.json` `version` still equals
+   `catalog/hooks/.version`, the action is a conflict ("hook plugin content
+   changed without a catalog/hooks/.version bump"); an unreadable installed
+   `plugin.json` (bounded, `lstat`-checked) is also a conflict. A version bump
+   is an update.
    - `apply` installs the plugin as `<config_home>/plugins/agent-config-bridge-hooks/`
      and keeps a provenance marker. A directory there without the marker is
      an unowned conflict.
@@ -224,8 +232,8 @@ Facts settled while building the product; they refine the Decision above.
   policy is in one file, bounded by the 20,000-token budget.
 - agy loads the plugin directory. A plugin-enablement switch in agy's own
   `config.json` could disable it, and the Bridge does not own that switch.
-  `doctor` checks that the plugin is loaded only when agy offers a
-  non-interactive way to list plugins.
+  `agy plugin list --json` exists (verified in a sandbox), but `doctor` does
+  not call it yet, so it reports that enablement is not verified.
 
 ### Security
 
@@ -247,7 +255,8 @@ agy version for each.
 1. Plugins under `~/.gemini/config/plugins/` load without being registered,
    and the hooks in them fire.
 2. `~/.agents/skills/` is read, and `~/.gemini/skills/` is not.
-3. `~/.gemini/config/GEMINI.md` is always loaded.
+3. `~/.gemini/config/GEMINI.md` is always loaded. The demotion threshold was
+   measured: files above 24,000 bytes become an on-demand pointer.
 4. `serverUrl` works with the loopback SAMC endpoint.
 5. `~/.gemini/config/mcp_config.json` is read by the CLI, not only by the IDE.
 6. The Windows paths are the same layout under `%USERPROFILE%`.
@@ -261,6 +270,24 @@ agy version for each.
 11. Which shell agy uses to run hook commands on Windows, whether `$HOME`
     expands there, and whether a Windows-specific command field exists. One
     rendered `gemini/hooks.json` serves both hosts.
+12. agy accepts the `.agent-config-bridge.json` marker in the plugin
+    directory: `agy plugin validate` passed with it (agy 1.5.30, sandbox).
+    Verified.
+13. agy ignores dot-prefixed staging directories under `plugins/`.
+14. agy picks up changed plugin content after a version bump.
+15. Hook scripts run when the command calls them through an interpreter
+    (`sh`, `python3`), since the digest does not cover file modes.
+16. The Windows agy launcher type (executable, `.cmd`, or other), for
+    `doctor`'s executable check.
+
+## Follow-ups
+
+- A `ProductProfile` capability table to replace the scattered
+  `Product.GEMINI` guards.
+- Move `_gemini_plugins_parent_is_safe` and `_render_gemini_hook_package` into
+  a public `gemini_plugin` module.
+- `LeafMcpLayout` fields for the config path, renderer, and label.
+- A doctor check via `agy plugin list --json`.
 
 ## Related decisions
 

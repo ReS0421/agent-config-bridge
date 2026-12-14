@@ -369,8 +369,11 @@ def test_doctor_gemini_hook_feature_check(tmp_path: Path) -> None:
     checks = _doctor(config)
 
     gemini = next(check for check in checks["hooks.enabled"] if check.target == "agy")
-    assert gemini.level is CheckLevel.OK
-    assert gemini.message == f"agy loads plugins from {home / 'plugins'} without registration"
+    assert gemini.level is CheckLevel.INFO
+    assert gemini.message == (
+        f"agy loads plugins from {home / 'plugins'} without registration; "
+        "whether agy has the plugin enabled is not verified"
+    )
     assert "hooks.config-unreadable" not in checks
 
 
