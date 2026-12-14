@@ -329,6 +329,13 @@ tree entries. A live catalog rediscovery and digest check still runs after
 rendering, so the frozen-input binding supplements rather than replaces normal
 staleness detection.
 
+The `gemini` product has no marketplace package. Its hook plugin is rendered by
+a separate agy renderer from each artifact's `gemini/hooks.json`
+(`gemini_hooks.py` validates the schema without importing other Bridge modules),
+merged into one `agent-config-bridge-hooks` plugin, and installed by `apply`
+into `<config_home>/plugins/`. agy hook documents are never derived from
+`common/` or the Codex/Claude Code documents.
+
 Every immutable build contains both marketplace documents and an integrity
 marker. Before reuse, the complete generated tree is rehashed and its Plugin
 lists/manifests are checked. The bridge then copies the build to
@@ -397,7 +404,15 @@ and `doctor` parse every manifest. Governance gates each server per target with
 `capability_kind = "tool"` and `delivery = "mcp-registration"`; a `tool`
 capability must deliver only `mcp/` artifacts and vice versa (GOV038).
 
-The two products keep their native writers:
+A `LeafMcpLayout` describes a product whose servers are owned leaves in a config
+file: the container key (`mcp_servers` or `mcpServers`), the server keys, the
+unowned children, and the arrays that count as absent when empty. Codex and
+gemini (`mcpServers` in `<config_home>/mcp_config.json`, unowned `disabled`)
+share one engine. A gemini `disabled` leaf is ignored while the server is
+declared and removed with the table, as Codex `tools` are.
+
+The products keep their native writers (gemini follows the Codex row, with
+`serverUrl` or `command`/`args` leaves):
 
 | Product | Delivered by | Desired shape | Ownership |
 | --- | --- | --- | --- |
@@ -723,7 +738,8 @@ state_dir/
     ├── instructions.json            # file-granular Instruction ownership
     ├── plugins.json                 # Plugin registration ownership
     ├── settings.json                # owned paths/value digests
-    ├── mcp.json                     # MCP ownership: Codex leaves/containers, Claude name → digest
+    ├── mcp.json                     # MCP ownership: Codex/gemini leaves/containers, Claude name → digest
+    ├── hook-plugin.json             # gemini hook-plugin ownership (plugin name, source id)
     └── scheduler.json               # heartbeat ownership
 ```
 

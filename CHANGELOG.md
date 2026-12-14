@@ -9,6 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A `gemini` product for Google's Antigravity CLI (`agy`,
+  [ADR-0010](docs/adr/0010-add-antigravity-gemini-product.md)) with the
+  `instructions`, `hooks`, and `mcp` components. `GEMINI.md` is delivered to
+  `<config_home>/GEMINI.md`; hooks come from each artifact's own
+  `gemini/hooks.json` (one group, six documented events, `command` handlers)
+  into a target-local `agent-config-bridge-hooks` plugin owned by a marker plus
+  `hook-plugin.json`; MCP servers become owned `mcpServers.<name>` entries in
+  `mcp_config.json`, with `disabled` left unowned. `doctor` adds
+  `mcp.disabled`, `mcp.unowned-conflict`, `skills.gemini-projection`, and
+  warnings for a non-empty `<config_home>/AGENTS.md`; it only reports whether
+  Orca's `orca-status` hook group exists. Config load rejects `skills`,
+  `settings`, `plugins`, and `schedules` for gemini targets and any
+  `config_home` other than `<user_home>/.gemini/config`. The Bridge never
+  writes `hooks.json`, `AGENTS.md`, `antigravity-cli/settings.json`, or
+  `~/.gemini/GEMINI.md`.
 - A repository-local `verify-bridge` agent skill (`.agents/skills/verify-bridge`,
   linked from `.claude/skills`) with a standard-library helper that runs the
   CLI from this checkout against a throwaway catalog, state directory, and
