@@ -108,8 +108,8 @@ is 9.6 KB, well inside the 24 KB per-file limit.
    delivered as `<config_home>/GEMINI.md`. The Bridge owns the whole file, as
    it does Codex `AGENTS.md`, and conflict and drift rules are unchanged.
    `<user_home>/.gemini/GEMINI.md` and `<config_home>/AGENTS.md` are never
-   written. `doctor` warns when either one is non-empty, because agy also
-   loads it.
+   written. `doctor` warns when `<config_home>/AGENTS.md` is non-empty,
+   because agy loads it as always-on policy next to the owned `GEMINI.md`.
 3. **Hooks.** agy hook documents come only from each hook artifact's
    `gemini/hooks.json`, written in agy's own schema: one group key with agy
    event names. `common/` and the other products' documents are never
@@ -169,7 +169,9 @@ is 9.6 KB, well inside the 24 KB per-file limit.
 
 ### Negative
 
-- Skill delivery to agy depends on the Codex projection on the same host.
+- Skill delivery to agy depends on the Codex projection on the same host,
+  and a Codex-targeted skill cannot opt out of agy: every skill in
+  `~/.agents/skills/` loads into agy sessions.
 - The Bridge cannot write global rules for agy that differ per file. All agy
   policy is in one file, bounded by the 20,000-token budget.
 - agy loads the plugin directory. A plugin-enablement switch in agy's own
@@ -185,8 +187,9 @@ is 9.6 KB, well inside the 24 KB per-file limit.
 - The Agent Organization boundary applies. An agy process started for the
   organization must use its own home or `config_home`, never ReS's
   `~/.gemini/config`. Otherwise the SAMC memory hook copies organization turns
-  into SAMC. The SAMC `gemini` client enforces its own guard; see
-  shared-agent-memory-core.
+  into SAMC. A SAMC-side guard in the planned `gemini` memory client is a
+  separate shared-agent-memory-core change and does not exist yet; this ADR
+  does not rely on it.
 
 ## Verification before Accepted
 
@@ -207,10 +210,13 @@ agy version for each.
 9. Whether `${NAME}` is expanded in `mcp_config.json` `env` and `headers`.
 10. That a plugin `PreToolUse` hook returning `ask` prompts before
     `git push`, and the exact name of the shell tool.
+11. Which shell agy uses to run hook commands on Windows, whether `$HOME`
+    expands there, and whether a Windows-specific command field exists. One
+    rendered `gemini/hooks.json` serves both hosts.
 
 ## Related decisions
 
-- ADR-0001, ADR-0002 (amended: gemini runtime paths), ADR-0003 (third plugin
+- ADR-0001, ADR-0002 (amended: gemini allowlisted destinations), ADR-0003 (third plugin
   renderer), ADR-0004, ADR-0009.
 
 ## References
