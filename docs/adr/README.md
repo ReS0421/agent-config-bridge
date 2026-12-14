@@ -18,6 +18,7 @@ decision.
 | [0007](0007-preserve-codex-profile-hook-trust-state.md)      | Preserve Codex profile Hook trust state   | Accepted | 2026-07-30 |
 | [0008](0008-generation-bound-retention-capture.md)           | Generation-bound retention capture        | Accepted | 2026-10-19 |
 | [0009](0009-register-mcp-servers-by-owned-entry.md)          | Register MCP servers by owned entry       | Accepted | 2026-11-02 |
+| [0010](0010-add-antigravity-gemini-product.md)               | Add Antigravity (agy) as the `gemini` product | Proposed | 2026-12-14 |
 
 ## Statuses
 

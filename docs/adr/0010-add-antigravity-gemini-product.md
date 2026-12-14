@@ -1,0 +1,225 @@
+# ADR-0010: Add Antigravity (agy) as the `gemini` product
+
+## Status
+
+Proposed — 2026-12-14
+
+## Context
+
+ReS runs Claude Code and Codex on the same operating base: catalog-owned
+instructions, skills, hooks, settings, and MCP servers, projected by the Bridge
+on every host. Google's Antigravity CLI, `agy`, is a headless terminal agent
+that replaces Gemini CLI. It shares its agent engine and its user configuration
+directory with the Antigravity desktop app and IDE. ReS decided on 2026-12-14
+to add it as a third product.
+
+These facts come from the official Antigravity documentation. The
+"Verification" section lists the ones a real installation must still confirm.
+
+- Shared user configuration lives in `~/.gemini/config/`:
+  - `hooks.json`
+  - `mcp_config.json`
+  - `skills/`, `rules/`, and `plugins/`
+  - the always-on instruction files `AGENTS.md` and `GEMINI.md`
+- CLI user settings live in `~/.gemini/antigravity-cli/settings.json`. This
+  file holds `permissions.{allow,ask,deny}`, `agentMode`, `toolPermission`,
+  and `trustedWorkspaces`.
+- Conversation data lives in `~/.gemini/antigravity-cli/`, next to the
+  settings file.
+- Skills are also read from the cross-tool `~/.agents/skills/`. The Bridge
+  already projects that directory for Codex.
+- `hooks.json` has a group name at its top level and one or more event keys
+  inside each group. The documented events are `SessionStart`, `PreToolUse`,
+  `PostToolUse`, `PreInvocation`, `PostInvocation`, and `Stop`. Timeouts are
+  in seconds. User hooks fail open.
+- A plugin is a directory under `~/.gemini/config/plugins/<name>/`. It holds a
+  manifest and its own `hooks.json`, `mcp_config.json`, `skills/`, and
+  `rules/`. MCP tools from a plugin are namespaced `<plugin>_<server>`.
+- MCP entries are `mcpServers.<name>`. Each entry uses either `command` with
+  `args`, `env`, and `cwd`, or `serverUrl`. `httpUrl` and SSE are not
+  supported.
+- Global and always-on rules share a budget of 20,000 tokens, and each file is
+  limited to 24,000 bytes. When the budget is exceeded, agy demotes the largest
+  files to on-demand pointers.
+
+Orca already writes an `orca-status` group into `~/.gemini/config/hooks.json`
+on both hosts for its session status. Orca's writer edits only the JSON path
+under that group key, as seen in Orca's bundled `node-cli` code. That
+observation comes from reading the code; it was not tested at runtime. Orca
+also writes Gemini CLI hooks into `~/.gemini/settings.json`. Gemini CLI is a
+separate product, and this ADR does not touch that file.
+
+`~/.gemini/skills/` holds 19 Cloudflare skills on WSL. No Bridge projection
+owns them. agy is not documented to read that directory.
+
+## Decision drivers
+
+- Same policy, skills, MCP servers, and memory hooks as the other two products,
+  so `git-ops` rule 5 and the data boundaries also bind agy sessions.
+- Never become a second writer of a file another tool regenerates (Orca's
+  `hooks.json` group, product-written conversation and login state).
+- Reuse the owned-leaf engine (ADR-0004), owned MCP entries (ADR-0009), and
+  target-specific rendering (ADR-0001) rather than adding a new mutation model.
+- Do not load any skill twice into agy.
+
+## Considered options
+
+### Hooks: edit `~/.gemini/config/hooks.json` by owned group
+
+The Bridge would own a group key such as `agent-config-bridge` next to
+Orca's `orca-status` group. That makes the Bridge a second writer of a file
+Orca rewrites on its own schedule. Merge order across groups is also
+undocumented.
+
+### Hooks: deliver an Antigravity plugin package (chosen)
+
+ADR-0003 already renders hooks into per-product plugin packages. A third
+renderer writes `~/.gemini/config/plugins/<package>/` with the agy manifest
+and `hooks.json`. The Bridge owns the whole directory, and `hooks.json`
+stays Orca's alone.
+
+### Skills: project into `~/.gemini/config/skills/`
+
+This copies the same skills that agy already reads from `~/.agents/skills/`.
+Two copies of a skill under one name give agy duplicate or ambiguous entries.
+
+### Skills: rely on the shared `~/.agents/skills/` projection (chosen)
+
+The `skills` component is not offered for `gemini` targets. A catalog skill
+reaches agy when it targets Codex on the same platform. `doctor` warns when a
+skill targets `gemini` but no Codex target on that host projects it.
+
+### Instructions: `~/.gemini/config/rules/*.md` vs one `GEMINI.md`
+
+Rules files need YAML frontmatter, and the frontmatter contract is only partly
+documented. One always-on file mirrors the Codex `AGENTS.md` path. Codex's file
+is 9.6 KB, well inside the 24 KB per-file limit.
+
+## Decision
+
+1. Add `Product.GEMINI = "gemini"`. A `gemini` target has these defaults:
+   - `config_home` is `<user_home>/.gemini/config`.
+   - It is supported on `linux` and `windows`. On `macos` the catalog decides,
+     and no Mac target is planned.
+   - The components it can select are `instructions`, `hooks`, and `mcp`.
+     `skills`, `settings`, `plugins`, and `schedules` are rejected at config
+     load.
+2. **Instructions.** The bundle `instructions/<bundle>/gemini/GEMINI.md` is
+   delivered as `<config_home>/GEMINI.md`. The Bridge owns the whole file, as
+   it does Codex `AGENTS.md`, and conflict and drift rules are unchanged.
+   `<user_home>/.gemini/GEMINI.md` and `<config_home>/AGENTS.md` are never
+   written. `doctor` warns when `<config_home>/AGENTS.md` is non-empty,
+   because agy loads it as always-on policy next to the owned `GEMINI.md`.
+3. **Hooks.** agy hook documents come only from each hook artifact's
+   `gemini/hooks.json`, written in agy's own schema: one group key with agy
+   event names. `common/` and the other products' documents are never
+   translated into it, following ADR-0004's rule against invented
+   translations. Commands use absolute or `$HOME`-based paths, because agy is
+   not documented to set a plugin-root variable. The renderer merges every
+   selected artifact into one product plugin, `agent-config-bridge-hooks`,
+   which is versioned by `catalog/hooks/.version` like the other two products
+   (ADR-0003).
+   - `apply` installs the plugin as `<config_home>/plugins/agent-config-bridge-hooks/`
+     and keeps a provenance marker. A directory there without the marker is
+     an unowned conflict.
+   - `<config_home>/hooks.json` is never read for planning and never written.
+     `doctor` only reports whether an `orca-status` group exists.
+4. **Settings.** Not offered in the first version. agy keeps
+   `permissions.{allow,ask,deny}` as lists in
+   `~/.gemini/antigravity-cli/settings.json`. ADR-0004 owns a list as one
+   atomic leaf, so an entry that agy appends after a user approval would turn
+   the whole target into DRIFT and block `apply`. Push and merge approval is
+   enforced instead by `GEMINI.md` and a `PreToolUse` hook in the plugin that
+   returns `ask` for `git push` and `gh pr merge`. Settings come back in a
+   later ADR, after verification shows which keys agy writes.
+5. **MCP.** Owned entries (ADR-0009) go in `<config_home>/mcp_config.json`
+   under `mcpServers.<name>`, written by `apply` in the JSON engine. An `http`
+   manifest renders as `serverUrl`, and `stdio` renders as
+   `command`/`args`. A manifest that declares `env_vars` or
+   `bearer_token_env_var` is a plan error for a `gemini` target until
+   `${NAME}` expansion in `mcp_config.json` is verified. Plugin-scoped MCP is
+   not used, so tool names stay unprefixed. Adoption and release work as they
+   do for Codex.
+6. **Ownership allowlist.** ADR-0002 is amended by adding exactly these
+   `gemini` destinations to the Bridge allowlist:
+   - `<config_home>/GEMINI.md`
+   - `<config_home>/plugins/agent-config-bridge-hooks/`
+   - the owned `mcpServers.<name>` entries in `<config_home>/mcp_config.json`
+
+   Everything else under `~/.gemini/` stays outside Bridge ownership. That
+   includes `hooks.json`, `config.json`, `projects/`, `sidecars/`, the
+   `antigravity*/` data directories, and Gemini CLI's `~/.gemini/settings.json`.
+7. **Implementation notes.**
+   - `config.py` currently derives `<config_home>/skills` as the skill root
+     for any non-Codex product, and its overlap check exempts only Claude
+     Code. A `gemini` target must have no skill root and be exempt from that
+     check.
+   - Governance `_TARGET_PRODUCTS` gains `gemini`.
+   - A skill that targets `gemini` is delivered through the Codex projection.
+     `doctor` warns when the host has no Codex target that projects it.
+
+## Consequences
+
+### Positive
+
+- agy receives the same rules, MCP servers, and memory hooks through reviewed
+  catalog changes. Plan and doctor report drift on all three products.
+- Orca's status hooks and the Bridge's hooks never share a file.
+- No duplicate skills.
+
+### Negative
+
+- Skill delivery to agy depends on the Codex projection on the same host,
+  and a Codex-targeted skill cannot opt out of agy: every skill in
+  `~/.agents/skills/` loads into agy sessions.
+- The Bridge cannot write global rules for agy that differ per file. All agy
+  policy is in one file, bounded by the 20,000-token budget.
+- agy loads the plugin directory. A plugin-enablement switch in agy's own
+  `config.json` could disable it, and the Bridge does not own that switch.
+  `doctor` checks that the plugin is loaded only when agy offers a
+  non-interactive way to list plugins.
+
+### Security
+
+- The `PreToolUse` hook is advisory. User hooks fail open.
+  The git-ops rules in `GEMINI.md` remain the primary control, as they are for
+  the other products.
+- The Agent Organization boundary applies. An agy process started for the
+  organization must use its own home or `config_home`, never ReS's
+  `~/.gemini/config`. Otherwise the SAMC memory hook copies organization turns
+  into SAMC. A SAMC-side guard in the planned `gemini` memory client is a
+  separate shared-agent-memory-core change and does not exist yet; this ADR
+  does not rely on it.
+
+## Verification before Accepted
+
+Confirm each item on a real `agy` installation on WSL and Windows. Record the
+agy version for each.
+
+1. Plugins under `~/.gemini/config/plugins/` load without being registered,
+   and the hooks in them fire.
+2. `~/.agents/skills/` is read, and `~/.gemini/skills/` is not.
+3. `~/.gemini/config/GEMINI.md` is always loaded.
+4. `serverUrl` works with the loopback SAMC endpoint.
+5. `~/.gemini/config/mcp_config.json` is read by the CLI, not only by the IDE.
+6. The Windows paths are the same layout under `%USERPROFILE%`.
+7. Whether agy sets a plugin-root variable for hook commands.
+8. Which keys agy, the IDE, or the desktop app write in
+   `antigravity-cli/settings.json` and `mcp_config.json`, including appends to
+   `permissions.*`.
+9. Whether `${NAME}` is expanded in `mcp_config.json` `env` and `headers`.
+10. That a plugin `PreToolUse` hook returning `ask` prompts before
+    `git push`, and the exact name of the shell tool.
+11. Which shell agy uses to run hook commands on Windows, whether `$HOME`
+    expands there, and whether a Windows-specific command field exists. One
+    rendered `gemini/hooks.json` serves both hosts.
+
+## Related decisions
+
+- ADR-0001, ADR-0002 (amended: gemini allowlisted destinations), ADR-0003 (third plugin
+  renderer), ADR-0004, ADR-0009.
+
+## References
+
+- Antigravity docs: hooks, skills, mcp, rules, permissions, settings (CLI),
+  cli/plugins — https://antigravity.google/docs
