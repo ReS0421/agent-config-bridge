@@ -22,20 +22,26 @@ from agent_config_bridge.instructions import (
     instruction_source_id,
 )
 from agent_config_bridge.mcp import (
+    GEMINI_MCP_LAYOUT,
+    LEAF_MCP_PRODUCTS,
     ClaudeMcpPlan,
     McpError,
     McpServer,
     claude_user_config_path,
     codex_owned_table_rules,
-    codex_unowned_server_keys,
     discover_mcp_servers,
+    gemini_mcp_config_path,
+    leaf_mcp_layout,
     mcp_leaves_digest,
+    owned_table_rules,
     read_claude_mcp_servers,
     reconcile_claude_mcp,
     release_hint,
     render_claude_spec,
     render_codex_leaves,
+    render_gemini_leaves,
     server_review,
+    unowned_server_keys,
 )
 from agent_config_bridge.models import BridgeConfig, Component, LinkMode, Platform, Product, Surface, TargetConfig
 from agent_config_bridge.path_safety import path_comparison_key, paths_overlap, read_symlink_target
@@ -97,9 +103,12 @@ __all__ = [
     "build_plan",
     "codex_mcp_removed_approvals",
     "codex_mcp_unowned_keys",
+    "mcp_unowned_keys",
     "desired_mcp_servers",
     "plan_claude_mcp",
     "plan_codex_mcp",
+    "plan_gemini_mcp",
+    "plan_leaf_mcp",
 ]
 
 
@@ -338,19 +347,24 @@ def build_plan(
                         )
 
         target_mcp_servers = desired_mcp_servers(target, resolved, mcp_catalog)
-        if target.product is Product.CODEX:
-            codex_mcp_plan = plan_codex_mcp(config, target, target_mcp_servers)
-            if codex_mcp_plan.changes:
-                actions.append(_codex_mcp_action(target, inventory, codex_mcp_plan))
+        if target.product is Product.GEMINI and not (target_mcp_servers or read_mcp_leaf_state(config, target).entries):
+            # Nothing selected and nothing owned: never read agy's mcp_config.json.
+            pass
+        elif target.product in LEAF_MCP_PRODUCTS:
+            leaf_mcp_plan = plan_leaf_mcp(config, target, target_mcp_servers)
+            if leaf_mcp_plan.changes:
+                actions.append(_leaf_mcp_action(target, inventory, leaf_mcp_plan))
+            product_label = "Codex" if target.product is Product.CODEX else target.product.value
             warnings.extend(
-                f"{target.name}: owned Codex MCP server {name} also carries keys the Bridge does not manage: "
+                f"{target.name}: owned {product_label} MCP server {name} also carries keys the Bridge does not manage: "
                 f"{', '.join(safe_key(key) for key in keys)}"
-                for name, keys in codex_mcp_unowned_keys(codex_mcp_plan).items()
+                for name, keys in mcp_unowned_keys(leaf_mcp_plan).items()
             )
-            warnings.extend(
-                f"{target.name}: removing mcp_servers.{name} also deletes its tools approvals ({count})"
-                for name, count in codex_mcp_removed_approvals(codex_mcp_plan).items()
-            )
+            if target.product is Product.CODEX:
+                warnings.extend(
+                    f"{target.name}: removing mcp_servers.{name} also deletes its tools approvals ({count})"
+                    for name, count in codex_mcp_removed_approvals(leaf_mcp_plan).items()
+                )
         elif target.product is Product.CLAUDE_CODE:
             if target.platform is host_platform:
                 claude_mcp_plan = plan_claude_mcp(config, target, target_mcp_servers)
@@ -362,8 +376,6 @@ def build_plan(
                     f"{target.name}: Claude Code MCP registration is omitted on this {host_platform.value} host; "
                     f"run plan/register from the configured {target.platform.value} platform"
                 )
-        elif target_mcp_servers:
-            raise McpError(f"{target.name}: MCP delivery to gemini targets is not available in this build")
         reviews.extend(server_review(server, target) for server in target_mcp_servers)
 
         published_schedules = schedule_publish_path(config, target)
@@ -539,8 +551,43 @@ def plan_codex_mcp(
     )
 
 
-def codex_mcp_unowned_keys(plan: SettingsPatchPlan) -> dict[str, tuple[str, ...]]:
-    """Return unexpected unowned keys in owned Codex server tables, by server name.
+def plan_gemini_mcp(
+    config: BridgeConfig,
+    target: TargetConfig,
+    servers: Sequence[McpServer],
+) -> SettingsPatchPlan:
+    """Plan owned gemini ``mcpServers`` leaves against ``<config_home>/mcp_config.json`` (ADR-0010)."""
+
+    if target.product is not Product.GEMINI:
+        raise McpError(f"target {target.name!r} is not a gemini target")
+    desired = tuple(leaf for server in servers for leaf in render_gemini_leaves(server, target))
+    previous = _owned_settings(read_mcp_leaf_state(config, target))
+    return plan_settings_patch(
+        Product.GEMINI,
+        gemini_mcp_config_path(target),
+        desired,
+        previous,
+        owned_tables=owned_table_rules(GEMINI_MCP_LAYOUT, (leaf.path for leaf in previous)),
+        claimed_tables=tuple((GEMINI_MCP_LAYOUT.container, server.name) for server in servers),
+    )
+
+
+def plan_leaf_mcp(
+    config: BridgeConfig,
+    target: TargetConfig,
+    servers: Sequence[McpServer],
+) -> SettingsPatchPlan:
+    """Plan owned MCP leaves for a Codex or gemini target."""
+
+    if target.product is Product.CODEX:
+        return plan_codex_mcp(config, target, servers)
+    if target.product is Product.GEMINI:
+        return plan_gemini_mcp(config, target, servers)
+    raise McpError(f"target {target.name!r} has no owned MCP leaves")
+
+
+def mcp_unowned_keys(plan: SettingsPatchPlan) -> dict[str, tuple[str, ...]]:
+    """Return unexpected unowned keys in owned server tables, by server name.
 
     These keys are not conflicts; the Bridge reports them so the owner can
     review settings the catalog does not declare.
@@ -549,7 +596,13 @@ def codex_mcp_unowned_keys(plan: SettingsPatchPlan) -> dict[str, tuple[str, ...]
     if not plan.previous:
         return {}
     document = read_settings_document(plan.product, plan.destination)
-    return codex_unowned_server_keys(document, (leaf.path for leaf in plan.previous))
+    return unowned_server_keys(leaf_mcp_layout(plan.product), document, (leaf.path for leaf in plan.previous))
+
+
+def codex_mcp_unowned_keys(plan: SettingsPatchPlan) -> dict[str, tuple[str, ...]]:
+    """Return unexpected unowned keys in owned Codex server tables, by server name."""
+
+    return mcp_unowned_keys(plan)
 
 
 def codex_mcp_removed_approvals(plan: SettingsPatchPlan) -> dict[str, int]:
@@ -697,7 +750,7 @@ def _settings_action(
     )
 
 
-def _codex_mcp_action(
+def _leaf_mcp_action(
     target: TargetConfig,
     inventory: CatalogInventory,
     plan: SettingsPatchPlan,

@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_config_bridge.catalog import Artifact, CatalogInventory, is_windows_portable_path_component
-from agent_config_bridge.mcp import CODEX_SERVER_KEYS
+from agent_config_bridge.mcp import CODEX_MCP_LAYOUT, LEAF_MCP_PRODUCTS, LeafMcpLayout, leaf_mcp_layout
 from agent_config_bridge.models import BridgeConfig, Component, LinkMode, Platform, Product, TargetConfig
 from agent_config_bridge.path_safety import path_comparison_key
 from agent_config_bridge.platforms import product_home_environment_unsets
@@ -103,7 +103,7 @@ class RegistrationState:
 class McpState:
     """MCP server ownership for one target (ADR-0009), kept in ``mcp.json``.
 
-    ``leaves`` records owned Codex ``mcp_servers`` leaves and the containers
+    ``leaves`` records owned Codex ``mcp_servers`` or gemini ``mcpServers`` leaves and the containers
     the Bridge created or adopted. ``claude_servers`` records ``(name,
     spec_digest)`` pairs for Claude Code user-scope servers registered or
     adopted by the Bridge. Plugin registration state never holds MCP
@@ -414,6 +414,7 @@ def read_mcp_state(config: BridgeConfig, target: TargetConfig) -> McpState:
             raise BridgeStateError(f"MCP ownership state is a broken symlink: {path}")
         return McpState(leaves=SettingsState(file_created=False, created_containers=(), entries=()))
     payload = _read_state_payload(path, "MCP ownership state")
+    layout = leaf_mcp_layout(target.product) if target.product in LEAF_MCP_PRODUCTS else CODEX_MCP_LAYOUT
     leaves = _parse_leaf_state(
         payload,
         path,
@@ -421,8 +422,8 @@ def read_mcp_state(config: BridgeConfig, target: TargetConfig) -> McpState:
         target,
         _mcp_identity(target),
         entries_key="mcp_leaves",
-        valid_entry=_is_valid_mcp_leaf,
-        valid_container=lambda container: container[0] == "mcp_servers" and len(container) <= 2,
+        valid_entry=_mcp_leaf_validator(layout),
+        valid_container=lambda container: container[0] == layout.container and len(container) <= 2,
     )
     raw_claude = payload.get("claude_servers")
     if not isinstance(raw_claude, dict) or not all(
@@ -435,13 +436,15 @@ def read_mcp_state(config: BridgeConfig, target: TargetConfig) -> McpState:
         raise BridgeStateError(f"invalid Claude MCP server ownership in MCP ownership state: {path}")
     if raw_claude and target.product is not Product.CLAUDE_CODE:
         raise BridgeStateError(f"Claude MCP server ownership recorded for a non-Claude target: {path}")
-    if leaves.entries and target.product is not Product.CODEX:
-        raise BridgeStateError(f"Codex MCP leaf ownership recorded for a non-Codex target: {path}")
+    if leaves.entries and target.product not in LEAF_MCP_PRODUCTS:
+        raise BridgeStateError(
+            f"MCP leaf ownership recorded for a target whose product has no owned MCP leaves: {path}"
+        )
     return McpState(leaves=leaves, claude_servers=tuple(sorted(raw_claude.items())))
 
 
 def read_mcp_leaf_state(config: BridgeConfig, target: TargetConfig) -> SettingsState:
-    """Read owned Codex ``mcp_servers`` leaves and Bridge-held containers."""
+    """Read owned Codex or gemini MCP leaves and Bridge-held containers."""
 
     return read_mcp_state(config, target).leaves
 
@@ -452,15 +455,18 @@ def read_claude_mcp_ownership(config: BridgeConfig, target: TargetConfig) -> tup
     return read_mcp_state(config, target).claude_servers
 
 
-def _is_valid_mcp_leaf(source_id: str, path: tuple[str, ...]) -> bool:
-    name = source_id.removeprefix("mcp/")
-    return (
-        source_id.startswith("mcp/")
-        and _ARTIFACT_NAME.fullmatch(name) is not None
-        and len(path) == 3
-        and path[:2] == ("mcp_servers", name)
-        and path[2] in CODEX_SERVER_KEYS
-    )
+def _mcp_leaf_validator(layout: LeafMcpLayout) -> Callable[[str, tuple[str, ...]], bool]:
+    def valid(source_id: str, path: tuple[str, ...]) -> bool:
+        name = source_id.removeprefix("mcp/")
+        return (
+            source_id.startswith("mcp/")
+            and _ARTIFACT_NAME.fullmatch(name) is not None
+            and len(path) == 3
+            and path[:2] == (layout.container, name)
+            and path[2] in layout.server_keys
+        )
+
+    return valid
 
 
 def _read_leaf_state(
@@ -677,7 +683,7 @@ def write_mcp_state(config: BridgeConfig, target: TargetConfig, state: McpState)
 
 
 def write_mcp_leaf_state(config: BridgeConfig, target: TargetConfig, leaves: SettingsState) -> None:
-    """Record owned Codex MCP leaves, keeping any Claude registration ownership."""
+    """Record owned Codex or gemini MCP leaves, keeping any Claude registration ownership."""
 
     current = read_mcp_state(config, target)
     write_mcp_state(config, target, McpState(leaves=leaves, claude_servers=current.claude_servers))
@@ -872,6 +878,8 @@ def _mcp_identity(target: TargetConfig) -> dict[str, str]:
 
     if target.product is Product.CODEX:
         mcp_file = target.config_home / "config.toml"
+    elif target.product is Product.GEMINI:
+        mcp_file = target.config_home / "mcp_config.json"
     elif product_home_environment_unsets(target):
         mcp_file = target.user_home / ".claude.json"
     else:

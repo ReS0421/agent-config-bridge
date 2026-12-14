@@ -31,7 +31,7 @@ from agent_config_bridge.planner import (
     SyncPlan,
     build_plan,
     desired_mcp_servers,
-    plan_codex_mcp,
+    plan_leaf_mcp,
 )
 from agent_config_bridge.platforms import current_platform
 from agent_config_bridge.provenance import write_instruction_dir_markers, write_skill_root_marker
@@ -588,13 +588,13 @@ def _apply_target_mcp(
     target: TargetConfig,
     action: Action,
 ) -> None:
-    """Apply owned Codex ``mcp_servers`` leaves and record their separate ownership."""
+    """Apply owned Codex or gemini MCP leaves and record their separate ownership."""
 
     if action.source_digest is None:
         raise ApplyError(f"MCP action has no source digest: {action.target}")
     previous_state = read_mcp_leaf_state(config, target)
     servers = desired_mcp_servers(target, resolved, discover_mcp_servers(inventory.root))
-    mcp_plan = plan_codex_mcp(config, target, servers)
+    mcp_plan = plan_leaf_mcp(config, target, servers)
     if mcp_leaves_digest(mcp_plan.desired) != action.source_digest:
         raise ApplyError(f"MCP server sources changed after planning: {target.name}")
     result = apply_settings_patch(mcp_plan)

@@ -17,15 +17,21 @@ from enum import StrEnum
 from agent_config_bridge.catalog import CatalogInventory
 from agent_config_bridge.governance import resolve_inventory
 from agent_config_bridge.mcp import (
+    GEMINI_MCP_LAYOUT,
+    LEAF_MCP_PRODUCTS,
     McpAdoptionEntry,
     McpAdoptionStatus,
     McpError,
     claude_adoption_entry,
     codex_adoption_entry,
     discover_mcp_servers,
+    gemini_mcp_config_path,
+    leaf_adoption_entry,
+    leaf_mcp_layout,
     read_claude_mcp_servers,
     render_claude_spec,
     render_codex_leaves,
+    render_gemini_leaves,
 )
 from agent_config_bridge.models import BridgeConfig, Component, Product, TargetConfig
 from agent_config_bridge.planner import desired_mcp_servers
@@ -162,6 +168,20 @@ def adoption_entries(
                 )
                 for server in selected
             )
+        elif target.product is Product.GEMINI:
+            document = read_settings_document(Product.GEMINI, gemini_mcp_config_path(target))
+            entries.extend(
+                leaf_adoption_entry(
+                    GEMINI_MCP_LAYOUT,
+                    target.name,
+                    server.name,
+                    render_gemini_leaves(server, target),
+                    document,
+                    owned_paths=frozenset(entry.path for entry in state.leaves.entries),
+                    foreign_paths=frozenset(),
+                )
+                for server in selected
+            )
         else:
             owned = dict(state.claude_servers)
             live = read_claude_mcp_servers(target)
@@ -195,7 +215,7 @@ def record_adoption(
         if not target_entries:
             continue
         state = read_mcp_state(config, target)
-        if target.product is Product.CODEX:
+        if target.product in LEAF_MCP_PRODUCTS:
             leaves = state.leaves
             entries = (
                 *leaves.entries,
@@ -207,7 +227,8 @@ def record_adoption(
             )
             # The adopted server table counts as Bridge-held, like a table the
             # Bridge created, so that removing the server removes the table.
-            containers = set(leaves.created_containers) | {("mcp_servers", entry.name) for entry in target_entries}
+            container = leaf_mcp_layout(target.product).container
+            containers = set(leaves.created_containers) | {(container, entry.name) for entry in target_entries}
             write_mcp_state(
                 config,
                 target,
@@ -248,7 +269,7 @@ def release_entries(
     owned_names: set[str] = set()
     for target in targets:
         state = read_mcp_state(config, target)
-        if target.product is Product.CODEX:
+        if target.product in LEAF_MCP_PRODUCTS:
             keys_by_name: dict[str, list[str]] = {}
             for entry in state.leaves.entries:
                 keys_by_name.setdefault(entry.path[1], []).append(entry.path[2])
@@ -256,7 +277,7 @@ def release_entries(
             entries.extend(
                 McpReleaseEntry(
                     target.name,
-                    Product.CODEX,
+                    target.product,
                     name,
                     McpReleaseStatus.RELEASABLE,
                     f"forget owned leaves: {', '.join(sorted(keys))}",
