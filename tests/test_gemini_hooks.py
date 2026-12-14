@@ -11,9 +11,11 @@ from pathlib import Path
 
 import pytest
 
+from agent_config_bridge import applier as applier_module
 from agent_config_bridge import renderer
+from agent_config_bridge.applier import ApplyError, apply_plan
 from agent_config_bridge.catalog import CatalogError, discover_catalog
-from agent_config_bridge.filesystem import MANAGED_MARKER, tree_digest
+from agent_config_bridge.filesystem import MANAGED_MARKER, FilesystemError, read_managed_marker, tree_digest
 from agent_config_bridge.gemini_hooks import GEMINI_HOOK_PLUGIN_NAME, GEMINI_HOOK_SOURCE_ID
 from agent_config_bridge.governance import resolve_inventory
 from agent_config_bridge.models import Component, LinkMode, Platform, Product, RetentionConfig, Surface
@@ -738,7 +740,7 @@ def test_claude_target_with_gemini_plugins_state_raises(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("which", ["plugins", "settings"])
-def test_gemini_state_switched_to_claude_raises(tmp_path: Path, which: str) -> None:
+def test_claude_state_switched_to_gemini_raises(tmp_path: Path, which: str) -> None:
     catalog = make_catalog(tmp_path / "catalog", skills=())
     config = make_config(tmp_path, catalog, product=Product.GEMINI, components=frozenset({Component.HOOKS}))
     target = config.targets[0]
@@ -824,3 +826,309 @@ def test_removal_with_state_and_unmarked_user_directory_is_conflict(tmp_path: Pa
 
     (action,) = _hook_actions(build_plan(_deselected(config), inventory))
     assert action.disposition is Disposition.CONFLICT
+
+
+def test_gemini_windows_target_reads_claude_plugins_state_identity(tmp_path: Path) -> None:
+    catalog = make_catalog(tmp_path / "catalog", skills=())
+    config = make_config(tmp_path, catalog, product=Product.GEMINI, components=frozenset({Component.HOOKS}))
+    target = replace(config.targets[0], platform=Platform.WINDOWS)
+    claude_target = replace(target, product=Product.CLAUDE_CODE, components=frozenset({Component.SKILLS}))
+    write_registered_plugins(replace(config, targets=(claude_target,)), claude_target, ("x",))
+    windows = replace(config, targets=(target,))
+    with pytest.raises(BridgeStateError, match="identity does not match"):
+        build_plan(windows, discover_catalog(windows))
+
+
+# --- Task 10: apply, update, and remove the gemini hook plugin -------------------------------------------------
+
+
+def _apply(config, inventory):
+    plan = build_plan(config, inventory)
+    return plan, apply_plan(config, inventory, plan)
+
+
+def test_apply_installs_plugin_with_marker_and_state(tmp_path: Path) -> None:
+    config, inventory = _plan_config(tmp_path)
+    target = config.targets[0]
+    hooks_json = target.config_home / "hooks.json"
+    hooks_json.parent.mkdir(parents=True, exist_ok=True)
+    hooks_json.write_text('{"orca-status": {}}', encoding="utf-8")
+    before = hooks_json.read_bytes()
+
+    plan, _ = _apply(config, inventory)
+
+    (action,) = _hook_actions(plan)
+    destination = _plugin_destination(config)
+    assert (destination / "plugin.json").is_file()
+    assert (destination / "hooks.json").is_file()
+    marker = read_managed_marker(destination)
+    assert marker is not None
+    assert marker["source_id"] == GEMINI_HOOK_SOURCE_ID
+    assert marker["installed_digest"] == action.source_digest
+    assert read_hook_plugin_state(config, target) == HookPluginState(GEMINI_HOOK_PLUGIN_NAME, GEMINI_HOOK_SOURCE_ID)
+    (replan,) = _hook_actions(build_plan(config, inventory))
+    assert replan.disposition is Disposition.NOOP
+    assert hooks_json.read_bytes() == before
+    assert not (config.state_dir / "builds").exists()
+    assert not (config.state_dir / "marketplace").exists()
+
+
+def test_apply_installs_rendered_package_not_raw_catalog(tmp_path: Path) -> None:
+    config, inventory = _plan_config(tmp_path)
+    (inventory.root / "hooks" / "alpha" / "common").mkdir(parents=True, exist_ok=True)
+    (inventory.root / "hooks" / "alpha" / "common" / "raw.txt").write_text("raw", encoding="utf-8")
+    inventory = discover_catalog(config)
+
+    _apply(config, inventory)
+
+    destination = _plugin_destination(config)
+    assert not (destination / "alpha").exists()
+    assert not (destination / "common").exists()
+    assert _files(destination) >= {"plugin.json", "hooks.json"}
+    assert not (destination / "raw.txt").exists()
+
+
+def test_apply_updates_after_version_bump_and_keeps_backup(tmp_path: Path) -> None:
+    config, inventory = _plan_config(tmp_path)
+    _apply(config, inventory)
+    (inventory.root / "hooks" / ".version").write_text("0.2.0\n", encoding="utf-8")
+    inventory = discover_catalog(config)
+
+    plan = build_plan(config, inventory)
+    (action,) = _hook_actions(plan)
+    assert action.disposition is Disposition.UPDATE
+    apply_plan(config, inventory, plan)
+
+    destination = _plugin_destination(config)
+    assert json.loads((destination / "plugin.json").read_text(encoding="utf-8"))["version"] == "0.2.0"
+    backups = list((config.state_dir / "backups" / config.targets[0].name / GEMINI_HOOK_PLUGIN_NAME).iterdir())
+    assert len(backups) == 1
+    (replan,) = _hook_actions(build_plan(config, inventory))
+    assert replan.disposition is Disposition.NOOP
+
+
+def test_apply_refuses_when_catalog_changes_after_plan(tmp_path: Path) -> None:
+    config, inventory = _plan_config(tmp_path)
+    plan = build_plan(config, inventory)
+    changed = _valid("alpha")
+    changed["alpha"]["SessionStart"][0]["timeout"] = 9  # type: ignore[index]
+    (inventory.root / "hooks" / "alpha" / "gemini" / "hooks.json").write_text(json.dumps(changed), encoding="utf-8")
+
+    with pytest.raises(ApplyError):
+        apply_plan(config, discover_catalog(config), plan)
+
+    assert not _plugin_destination(config).exists()
+
+
+def test_apply_rejects_package_whose_digest_differs_from_the_plan(tmp_path: Path) -> None:
+    """The re-render inside apply is verified against the planned digest, independent of the stale-plan check."""
+
+    config, inventory = _plan_config(tmp_path)
+    plan = build_plan(config, inventory)
+    real_render = applier_module.render_gemini_hook_package
+
+    def tampering_render(hooks, hook_version, report, destination):  # type: ignore[no-untyped-def]
+        real_render(hooks, hook_version, report, destination)
+        (destination / "hooks.json").write_text("{}\n", encoding="utf-8")
+
+    applier_module.render_gemini_hook_package = tampering_render  # type: ignore[assignment]
+    try:
+        with pytest.raises(FilesystemError, match="changed after planning"):
+            apply_plan(config, inventory, plan)
+    finally:
+        applier_module.render_gemini_hook_package = real_render
+    assert not _plugin_destination(config).exists()
+    assert read_hook_plugin_state(config, config.targets[0]) is None
+
+
+def test_apply_removes_deselected_plugin(tmp_path: Path) -> None:
+    config, inventory = _plan_config(tmp_path)
+    _apply(config, inventory)
+    deselected = _deselected(config)
+
+    plan = build_plan(deselected, inventory)
+    (action,) = _hook_actions(plan)
+    assert action.disposition is Disposition.REMOVE
+    apply_plan(deselected, inventory, plan)
+
+    assert not _plugin_destination(config).exists()
+    assert read_hook_plugin_state(config, config.targets[0]) is None
+    backups = list((config.state_dir / "backups" / config.targets[0].name / GEMINI_HOOK_PLUGIN_NAME).iterdir())
+    assert len(backups) == 1
+
+
+def test_create_checkpoints_state_before_copy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config, inventory = _plan_config(tmp_path)
+    plan = build_plan(config, inventory)
+    seen: list[HookPluginState | None] = []
+
+    def failing_copy(*args: object, **kwargs: object) -> None:
+        seen.append(read_hook_plugin_state(config, config.targets[0]))
+        raise FilesystemError("boom")
+
+    monkeypatch.setattr(applier_module, "apply_copy", failing_copy)
+    with pytest.raises(FilesystemError):
+        apply_plan(config, inventory, plan)
+
+    assert seen == [HookPluginState(GEMINI_HOOK_PLUGIN_NAME, GEMINI_HOOK_SOURCE_ID)]
+    assert read_hook_plugin_state(config, config.targets[0]) is None
+    assert not _plugin_destination(config).exists()
+
+
+def test_crash_after_copy_keeps_ownership_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config, inventory = _plan_config(tmp_path)
+    plan = build_plan(config, inventory)
+    real_copy = applier_module.apply_copy
+
+    def copy_then_interrupt(*args: object, **kwargs: object) -> None:
+        real_copy(*args, **kwargs)  # type: ignore[arg-type]
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(applier_module, "apply_copy", copy_then_interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        apply_plan(config, inventory, plan)
+    monkeypatch.undo()
+
+    assert read_hook_plugin_state(config, config.targets[0]) is not None
+    (action,) = _hook_actions(build_plan(config, inventory))
+    assert action.disposition is Disposition.NOOP
+
+
+def test_drifted_plugin_blocks_apply(tmp_path: Path) -> None:
+    config, inventory = _plan_config(tmp_path)
+    _apply(config, inventory)
+    installed = _plugin_destination(config) / "hooks.json"
+    installed.write_text(installed.read_text(encoding="utf-8") + "\n// drift\n", encoding="utf-8")
+    kept = installed.read_bytes()
+
+    plan = build_plan(config, inventory)
+    (action,) = _hook_actions(plan)
+    assert action.disposition is Disposition.CONFLICT
+    with pytest.raises(ApplyError):
+        apply_plan(config, inventory, plan)
+    assert installed.read_bytes() == kept
+
+
+def test_removal_never_deletes_a_modified_directory(tmp_path: Path) -> None:
+    config, inventory = _plan_config(tmp_path)
+    _apply(config, inventory)
+    deselected = _deselected(config)
+    plan = build_plan(deselected, inventory)
+    extra = _plugin_destination(config) / "user-note.txt"
+    extra.write_text("mine", encoding="utf-8")
+
+    # A modification after planning is caught by the stale-plan check ...
+    with pytest.raises(ApplyError):
+        apply_plan(deselected, inventory, plan)
+    assert extra.exists()
+    # ... and one before planning is a planned conflict.
+    (action,) = _hook_actions(build_plan(deselected, inventory))
+    assert action.disposition is Disposition.CONFLICT
+    with pytest.raises(ApplyError):
+        apply_plan(deselected, inventory, build_plan(deselected, inventory))
+    assert extra.exists()
+    assert read_hook_plugin_state(config, config.targets[0]) is not None
+
+
+def test_final_loop_clears_state_when_plugin_already_absent(tmp_path: Path) -> None:
+    config, inventory = _plan_config(tmp_path)
+    _apply(config, inventory)
+    shutil.rmtree(_plugin_destination(config))
+    deselected = _deselected(config)
+
+    plan = build_plan(deselected, inventory)
+    (action,) = _hook_actions(plan)
+    assert action.disposition is Disposition.NOOP
+    apply_plan(deselected, inventory, plan)
+
+    assert read_hook_plugin_state(config, config.targets[0]) is None
+
+
+def test_remove_branch_clears_state_before_final_loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config, inventory = _plan_config(tmp_path)
+    _apply(config, inventory)
+    deselected = _deselected(config)
+    plan = build_plan(deselected, inventory)
+
+    def stop_before_final_reconciliation(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("stop")
+
+    monkeypatch.setattr(applier_module, "write_skill_state", stop_before_final_reconciliation)
+    with pytest.raises(RuntimeError, match="stop"):
+        apply_plan(deselected, inventory, plan)
+
+    assert not _plugin_destination(config).exists()
+    assert read_hook_plugin_state(config, config.targets[0]) is None
+
+
+def test_interrupted_staging_leaves_no_temp_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent_config_bridge import filesystem
+
+    config, inventory = _plan_config(tmp_path)
+    plan = build_plan(config, inventory)
+    real_copytree = shutil.copytree
+
+    def copy_then_interrupt(*args: object, **kwargs: object) -> None:
+        real_copytree(*args, **kwargs)  # type: ignore[arg-type]
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(filesystem.shutil, "copytree", copy_then_interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        apply_plan(config, inventory, plan)
+    monkeypatch.undo()
+
+    plugins = _plugin_destination(config).parent
+    assert not _plugin_destination(config).exists()
+    assert [entry.name for entry in plugins.iterdir()] == []
+
+
+def test_staging_cleanup_never_follows_symlinks_or_touches_other_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_config_bridge import filesystem
+
+    config, inventory = _plan_config(tmp_path)
+    plan = build_plan(config, inventory)
+    plugins = _plugin_destination(config).parent
+    plugins.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("keep", encoding="utf-8")
+    _symlink_to(plugins / f".{GEMINI_HOOK_PLUGIN_NAME}.agentbridge.link.tmp", outside)
+    other = plugins / ".other.agentbridge.x.tmp"
+    other.mkdir()
+
+    def interrupt(*args: object, **kwargs: object) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(filesystem.shutil, "copytree", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        apply_plan(config, inventory, plan)
+    monkeypatch.undo()
+
+    assert (outside / "keep.txt").read_text(encoding="utf-8") == "keep"
+    assert other.is_dir()
+
+
+def test_apply_rechecks_plugins_parent_before_writing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config, inventory = _plan_config(tmp_path)
+    plan = build_plan(config, inventory)
+    plugins = _plugin_destination(config).parent
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    victim = outside / f".{GEMINI_HOOK_PLUGIN_NAME}.agentbridge.{'0' * 32}.tmp"
+    victim.mkdir()
+    (victim / "keep").write_text("user data", encoding="utf-8")
+    real_render = applier_module.render_gemini_hook_package
+
+    def render_then_swap(hooks, hook_version, report, destination):  # type: ignore[no-untyped-def]
+        real_render(hooks, hook_version, report, destination)
+        _symlink_to(plugins, outside)
+
+    monkeypatch.setattr(applier_module, "render_gemini_hook_package", render_then_swap)
+    with pytest.raises(ApplyError, match="plugins"):
+        apply_plan(config, inventory, plan)
+
+    # Nothing is written through the swapped link, and cleanup never deletes through it.
+    assert sorted(path.name for path in outside.iterdir()) == [victim.name]
+    assert (victim / "keep").read_text(encoding="utf-8") == "user data"
