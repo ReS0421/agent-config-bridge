@@ -9,7 +9,7 @@ import shutil
 import stat
 import tempfile
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -20,6 +20,12 @@ from agent_config_bridge.catalog import (
     discover_catalog,
     validate_marketplace_inventory,
 )
+from agent_config_bridge.filesystem import tree_digest
+from agent_config_bridge.gemini_hooks import (
+    GEMINI_HOOK_PLUGIN_NAME,
+    GeminiHookError,
+    validate_gemini_hook_document,
+)
 from agent_config_bridge.governance import GovernanceReport, ResolvedInventory, resolve_inventory
 from agent_config_bridge.models import BridgeConfig, Component, Product
 from agent_config_bridge.path_safety import is_directory_reparse_point, target_path_comparison_key
@@ -29,11 +35,13 @@ __all__ = [
     "RenderError",
     "RenderedMarketplace",
     "capture_marketplace_sources",
+    "gemini_hook_package_digest",
     "marketplace_build_path",
     "marketplace_digest",
     "marketplace_is_current",
     "marketplace_publish_path",
     "published_marketplace_digest",
+    "render_gemini_hook_package",
     "render_marketplace",
     "validate_marketplace_build",
 ]
@@ -420,7 +428,9 @@ def _selected_products(config: BridgeConfig) -> frozenset[Product]:
     return frozenset(
         target.product
         for target in config.targets
-        if target.enabled and (Component.PLUGINS in target.components or Component.HOOKS in target.components)
+        if target.enabled
+        and target.product is not Product.GEMINI
+        and (Component.PLUGINS in target.components or Component.HOOKS in target.components)
     )
 
 
@@ -869,6 +879,80 @@ def _render_hook_plugin(
         raise RenderError("hook catalog has no validated version")
     manifest = _codex_hook_manifest(hook_version) if product is Product.CODEX else _claude_hook_manifest(hook_version)
     _write_json(destination / manifest_directory / "plugin.json", manifest)
+
+
+def render_gemini_hook_package(
+    hooks: Sequence[Artifact],
+    hook_version: str | None,
+    governance_report: GovernanceReport,
+    destination: Path,
+) -> None:
+    """Write the agy plugin package for one target's gated hooks into a new directory.
+
+    Only <artifact>/gemini/hooks.json and <artifact>/gemini/scripts/ are read; common/
+    and other product overlays are never consulted (ADR-0010 decision 3).
+    """
+
+    if not hooks:
+        raise RenderError("gemini hook package requires at least one selected hook")
+    if hook_version is None:
+        raise RenderError("hook catalog has no validated version")
+    destination.mkdir(parents=True, exist_ok=False)
+    merged: dict[str, Any] = {}
+    for artifact in sorted(hooks, key=lambda item: item.name):
+        document = artifact.path / "gemini" / "hooks.json"
+        try:
+            is_regular = stat.S_ISREG(_source_mode(document))
+        except RenderError:
+            is_regular = False
+        if not is_regular:
+            raise RenderError(
+                f"hook {artifact.name!r} has no gemini/hooks.json representation for a selected gemini target"
+            )
+        try:
+            payload = json.loads(document.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise RenderError(f"cannot read gemini hook document {document}: {exc}") from exc
+        try:
+            groups = validate_gemini_hook_document(payload, document, artifact_name=artifact.name)
+        except GeminiHookError as exc:
+            raise RenderError(str(exc)) from exc
+        for group_name, group in groups.items():
+            if group_name in merged:
+                raise RenderError(f"gemini hook group {group_name!r} is declared by more than one hook")
+            merged[group_name] = group
+        scripts = artifact.path / "gemini" / "scripts"
+        if os.path.lexists(scripts):
+            try:
+                scripts_is_dir = stat.S_ISDIR(_source_mode(scripts))
+            except RenderError:
+                scripts_is_dir = False
+            if not scripts_is_dir:
+                raise RenderError(f"hook {artifact.name!r} gemini/scripts must be a real directory")
+            _copy_overlay(scripts, destination / "scripts" / artifact.name, artifact.path / "gemini")
+        _copy_hook_attribution_files(artifact, governance_report, destination)
+    _write_json(destination / "hooks.json", merged)
+    _write_json(
+        destination / "plugin.json",
+        {
+            "description": "Lifecycle hooks rendered safely by Agent Config Bridge.",
+            "name": GEMINI_HOOK_PLUGIN_NAME,
+            "version": hook_version,
+        },
+    )
+
+
+def gemini_hook_package_digest(
+    hooks: Sequence[Artifact],
+    hook_version: str | None,
+    governance_report: GovernanceReport,
+) -> str:
+    """Render into a temporary directory and return the package tree digest."""
+
+    with tempfile.TemporaryDirectory(prefix="agentbridge-gemini-hooks-") as temporary:
+        package = Path(temporary) / "package"
+        render_gemini_hook_package(hooks, hook_version, governance_report, package)
+        return tree_digest(package, ignore_bytecode_caches=True)
 
 
 def _copy_hook_attribution_files(
