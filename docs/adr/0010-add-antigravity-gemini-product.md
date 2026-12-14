@@ -99,40 +99,64 @@ is 9.6 KB, well inside the 24 KB per-file limit.
 
 1. Add `Product.GEMINI = "gemini"`. A `gemini` target has these defaults:
    - `config_home` is `<user_home>/.gemini/config`.
-   - `settings_home` is `<user_home>/.gemini/antigravity-cli`.
    - It is supported on `linux` and `windows`. On `macos` the catalog decides,
      and no Mac target is planned.
-   - The components it can select are `instructions`, `hooks`, `settings`, and
-     `mcp`. `skills`, `plugins`, and `schedules` are rejected at config load.
+   - The components it can select are `instructions`, `hooks`, and `mcp`.
+     `skills`, `settings`, `plugins`, and `schedules` are rejected at config
+     load.
 2. **Instructions.** The bundle `instructions/<bundle>/gemini/GEMINI.md` is
    delivered as `<config_home>/GEMINI.md`. The Bridge owns the whole file, as
    it does Codex `AGENTS.md`, and conflict and drift rules are unchanged.
    `<user_home>/.gemini/GEMINI.md` and `<config_home>/AGENTS.md` are never
    written. `doctor` warns when either one is non-empty, because agy also
    loads it.
-3. **Hooks.** The renderer emits one Antigravity plugin package per hook
-   artifact, called `agentbridge-<artifact>`. It holds the plugin manifest and
-   a `hooks.json` built from the artifact's `common/` and `gemini/` documents.
-   `apply` installs it under `<config_home>/plugins/` and keeps a provenance
-   marker. A directory there without the marker is an unowned conflict.
-   `<config_home>/hooks.json` is never read for planning and never written.
-   `doctor` only reports whether an `orca-status` group exists.
-4. **Settings.** Owned leaves (ADR-0004) apply to
-   `<settings_home>/settings.json`, in the JSON engine already used for Claude
-   Code. The first use is `permissions.ask` entries for `command(git push)`
-   and `command(gh pr merge)`. A list value is owned as a whole leaf, as for
-   Claude Code. Unknown keys and product-written values are never owned.
+3. **Hooks.** agy hook documents come only from each hook artifact's
+   `gemini/hooks.json`, written in agy's own schema: one group key with agy
+   event names. `common/` and the other products' documents are never
+   translated into it, following ADR-0004's rule against invented
+   translations. Commands use absolute or `$HOME`-based paths, because agy is
+   not documented to set a plugin-root variable. The renderer merges every
+   selected artifact into one product plugin, `agent-config-bridge-hooks`,
+   which is versioned by `catalog/hooks/.version` like the other two products
+   (ADR-0003).
+   - `apply` installs the plugin as `<config_home>/plugins/agent-config-bridge-hooks/`
+     and keeps a provenance marker. A directory there without the marker is
+     an unowned conflict.
+   - `<config_home>/hooks.json` is never read for planning and never written.
+     `doctor` only reports whether an `orca-status` group exists.
+4. **Settings.** Not offered in the first version. agy keeps
+   `permissions.{allow,ask,deny}` as lists in
+   `~/.gemini/antigravity-cli/settings.json`. ADR-0004 owns a list as one
+   atomic leaf, so an entry that agy appends after a user approval would turn
+   the whole target into DRIFT and block `apply`. Push and merge approval is
+   enforced instead by `GEMINI.md` and a `PreToolUse` hook in the plugin that
+   returns `ask` for `git push` and `gh pr merge`. Settings come back in a
+   later ADR, after verification shows which keys agy writes.
 5. **MCP.** Owned entries (ADR-0009) go in `<config_home>/mcp_config.json`
    under `mcpServers.<name>`, written by `apply` in the JSON engine. An `http`
    manifest renders as `serverUrl`, and `stdio` renders as
-   `command`/`args`/`env`. Plugin-scoped MCP is not used, so tool names stay
-   unprefixed. Adoption and release work as they do for Codex.
-6. **Runtime state.** The following are on the ADR-0002 never-share list:
-   - `~/.gemini/antigravity*/`, apart from the owned leaves of
-     `antigravity-cli/settings.json`
-   - `~/.gemini/config/projects/` and `~/.gemini/config/sidecars/`
-   - `~/.gemini/config/config.json`
-   - `~/.gemini/settings.json`
+   `command`/`args`. A manifest that declares `env_vars` or
+   `bearer_token_env_var` is a plan error for a `gemini` target until
+   `${NAME}` expansion in `mcp_config.json` is verified. Plugin-scoped MCP is
+   not used, so tool names stay unprefixed. Adoption and release work as they
+   do for Codex.
+6. **Ownership allowlist.** ADR-0002 is amended by adding exactly these
+   `gemini` destinations to the Bridge allowlist:
+   - `<config_home>/GEMINI.md`
+   - `<config_home>/plugins/agent-config-bridge-hooks/`
+   - the owned `mcpServers.<name>` entries in `<config_home>/mcp_config.json`
+
+   Everything else under `~/.gemini/` stays outside Bridge ownership. That
+   includes `hooks.json`, `config.json`, `projects/`, `sidecars/`, the
+   `antigravity*/` data directories, and Gemini CLI's `~/.gemini/settings.json`.
+7. **Implementation notes.**
+   - `config.py` currently derives `<config_home>/skills` as the skill root
+     for any non-Codex product, and its overlap check exempts only Claude
+     Code. A `gemini` target must have no skill root and be exempt from that
+     check.
+   - Governance `_TARGET_PRODUCTS` gains `gemini`.
+   - A skill that targets `gemini` is delivered through the Codex projection.
+     `doctor` warns when the host has no Codex target that projects it.
 
 ## Consequences
 
@@ -155,7 +179,7 @@ is 9.6 KB, well inside the 24 KB per-file limit.
 
 ### Security
 
-- `permissions.ask` and a `PreToolUse` hook are advisory. User hooks fail open.
+- The `PreToolUse` hook is advisory. User hooks fail open.
   The git-ops rules in `GEMINI.md` remain the primary control, as they are for
   the other products.
 - The Agent Organization boundary applies. An agy process started for the
@@ -174,8 +198,15 @@ agy version for each.
 2. `~/.agents/skills/` is read, and `~/.gemini/skills/` is not.
 3. `~/.gemini/config/GEMINI.md` is always loaded.
 4. `serverUrl` works with the loopback SAMC endpoint.
-5. `permissions.ask` with `command(git push)` prompts before a push.
+5. `~/.gemini/config/mcp_config.json` is read by the CLI, not only by the IDE.
 6. The Windows paths are the same layout under `%USERPROFILE%`.
+7. Whether agy sets a plugin-root variable for hook commands.
+8. Which keys agy, the IDE, or the desktop app write in
+   `antigravity-cli/settings.json` and `mcp_config.json`, including appends to
+   `permissions.*`.
+9. Whether `${NAME}` is expanded in `mcp_config.json` `env` and `headers`.
+10. That a plugin `PreToolUse` hook returning `ask` prompts before
+    `git push`, and the exact name of the shell tool.
 
 ## Related decisions
 
