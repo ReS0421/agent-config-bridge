@@ -72,6 +72,12 @@ It never shares auth tokens, session databases, caches, logs, trust stores, or a
   preserve only a closed, typed Codex runtime suffix (model preferences,
   project trust, Hook state, and TUI metadata); Bridge never creates or edits
   those entries
+- A `gemini` product for Google's Antigravity CLI (`agy`,
+  [ADR-0010](docs/adr/0010-add-antigravity-gemini-product.md)) with the
+  `instructions`, `hooks`, and `mcp` components only: `GEMINI.md`, a
+  target-local hook plugin under `<config_home>/plugins/`, and owned
+  `mcpServers.<name>` entries in `<config_home>/mcp_config.json`. agy reads
+  Skills from the Codex projection at `~/.agents/skills`
 - Canonical Codex Skill destination: `~/.agents/skills`
 - Claude Code Skill destination: `~/.claude/skills`
 - Dual plugin source overlays with `.codex-plugin/plugin.json` and `.claude-plugin/plugin.json`
@@ -342,10 +348,19 @@ user_home = "~"
 components = ["skills", "hooks", "settings"] # optional target override
 surfaces = ["cli", "desktop"]
 enabled = true
+
+# Antigravity CLI (agy). Skills, settings, plugins, and schedules are rejected.
+# [[targets]]
+# name = "local-gemini"
+# product = "gemini"
+# platform = "auto"
+# user_home = "~"
+# components = ["instructions", "hooks", "mcp"]
+# enabled = true
 ```
 
-`config_home` is optional and defaults to `<user_home>/.codex` or
-`<user_home>/.claude`. Keep it explicit for nonstandard runtimes. For Claude
+`config_home` is optional and defaults to `<user_home>/.codex`,
+`<user_home>/.claude`, or `<user_home>/.gemini/config`. Keep it explicit for nonstandard runtimes. For Claude
 Code, standalone Skills are projected to `<config_home>/skills`, so a custom
 `CLAUDE_CONFIG_DIR` layout is honored. For Claude's default
 `<user_home>/.claude` home, Bridge removes any inherited `CLAUDE_CONFIG_DIR`
@@ -360,6 +375,12 @@ Skill root when at most one selects `skills`; every other target must exclude
 that component. A previous Skill ownership record remains a write claim until its
 target completes cleanup, so handoffs still require two separate reconciliations.
 Isolated sibling directories under one `user_home` remain valid.
+A `gemini` target's `config_home` must equal `<user_home>/.gemini/config`;
+config loading rejects any other value, so isolate a separate agy installation
+with its own `user_home`. A `gemini` target has no Skill root: agy reads Skills
+from `~/.agents/skills`, which a Codex target on the same platform projects
+(`doctor` warns with `skills.gemini-projection` when a skill targeted at
+`gemini` is missing there).
 `doctor` warns when a declared Skill discovery root, or one of its existing
 parents, is redirected through a symlink, junction, or directory reparse point.
 Validation and planning still use the effective physical path for isolation and
@@ -418,11 +439,40 @@ catalog/
         ├── claude-code/         # optional product overlay (no common/)
         │   ├── CLAUDE.md
         │   └── rules/git-workflow.md
-        └── codex/
-            ├── AGENTS.md
-            ├── model-instructions/team-lead.md
-            └── team-lead.config.toml # generated; never hand-edit
+        ├── codex/
+        │   ├── AGENTS.md
+        │   ├── model-instructions/team-lead.md
+        │   └── team-lead.config.toml # generated; never hand-edit
+        └── gemini/
+            └── GEMINI.md          # delivered as <config_home>/GEMINI.md
 ```
+
+Gemini (Antigravity CLI) hook artifacts use their own document, never a
+translation of `common/` or another product's file:
+
+```text
+hooks/<hook>/gemini/hooks.json     # regular file: {"<hook>": {"<Event>": [handlers]}}
+hooks/<hook>/gemini/scripts/       # optional; must be a real directory
+```
+
+Scripts install at
+`<config_home>/plugins/agent-config-bridge-hooks/scripts/<hook>/<file>`.
+
+The document has exactly one group, named after the hook. Its events come from
+the six documented agy events (`SessionStart`, `PreToolUse`, `PostToolUse`,
+`PreInvocation`, `PostInvocation`, `Stop`). Handlers are `command` handlers
+with only `type`, `command`, and a finite positive `timeout`. Commands must
+not use a plugin-root variable (agy is not documented to set one) or contain
+control characters. agy's working directory is the workspace, so commands must
+use absolute or `$HOME`-based paths such as
+`$HOME/.gemini/config/plugins/agent-config-bridge-hooks/scripts/<hook>/<file>`
+(stable because `config_home` is fixed) and call an interpreter explicitly
+(`sh`, `python3`), since the plugin digest does not cover file modes. The agy format is
+not the Codex or Claude Code hook format and is never derived from it.
+
+An MCP manifest that declares `env_vars` or `bearer_token_env_var` cannot
+target a `gemini` target; `http` renders as `serverUrl` and `stdio` as
+`command`/`args`.
 
 Instruction bundles have no `common/` overlay and are never merged: each
 destination file below the product configuration home has exactly one owning
@@ -629,6 +679,12 @@ for the schema and lifecycle.
   bits are not an ACL guarantee; place `state_dir` and product homes in a
   user-private ACL-protected location.
 - Product runtime state and secrets are out of scope by design.
+- `gemini` targets write only `<config_home>/GEMINI.md`,
+  `<config_home>/plugins/agent-config-bridge-hooks/`, and owned
+  `mcpServers.<name>` entries in `<config_home>/mcp_config.json`. The Bridge
+  never writes `<config_home>/hooks.json` (Orca keeps an `orca-status` group
+  there; `doctor` only reports whether that group exists), `<config_home>/AGENTS.md`,
+  `~/.gemini/antigravity-cli/settings.json`, or `~/.gemini/GEMINI.md`.
 
 Target `name` is the ownership-state identity. Before renaming or deleting a
 target—or changing its product/home identity—keep the old identity, set

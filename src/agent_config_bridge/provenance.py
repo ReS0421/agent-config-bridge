@@ -64,7 +64,7 @@ def write_skill_root_marker(
         _remove_marker_if_owned(target)
         return None
     root = skill_root_for_target(target)
-    if not root.is_dir():
+    if root is None or not root.is_dir():
         return None
     marker = root / ROOT_MARKER_FILENAME
     if marker.is_symlink():
@@ -101,7 +101,10 @@ def read_skill_root_marker(target: TargetConfig) -> dict[str, Any] | None:
             or was not written by the bridge.
     """
 
-    return _read_marker(skill_root_for_target(target) / ROOT_MARKER_FILENAME)
+    root = skill_root_for_target(target)
+    if root is None:
+        return None
+    return _read_marker(root / ROOT_MARKER_FILENAME)
 
 
 def _read_marker(marker: Path) -> dict[str, Any] | None:
@@ -132,7 +135,10 @@ def remove_skill_root_marker(target: TargetConfig) -> None:
         BridgeStateError: If the marker path is a symlink or cannot be removed.
     """
 
-    marker = skill_root_for_target(target) / ROOT_MARKER_FILENAME
+    root = skill_root_for_target(target)
+    if root is None:
+        return
+    marker = root / ROOT_MARKER_FILENAME
     if marker.is_symlink():
         raise BridgeStateError(f"cannot remove a symlinked provenance marker: {marker}")
     if not marker.is_file():

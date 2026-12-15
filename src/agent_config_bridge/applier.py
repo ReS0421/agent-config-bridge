@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import os
+import re
+import shutil
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -10,8 +14,10 @@ from agent_config_bridge.filesystem import (
     apply_copy,
     apply_link,
     apply_remove,
+    read_managed_marker,
     tree_digest,
 )
+from agent_config_bridge.gemini_hooks import GEMINI_HOOK_PLUGIN_NAME, GEMINI_HOOK_SOURCE_ID
 from agent_config_bridge.governance import ResolvedInventory, resolve_inventory
 from agent_config_bridge.instructions import (
     apply_instruction_copy,
@@ -23,19 +29,21 @@ from agent_config_bridge.instructions import (
     instruction_source_id,
 )
 from agent_config_bridge.mcp import discover_mcp_servers, mcp_leaves_digest
-from agent_config_bridge.models import BridgeConfig, Component, LinkMode, Platform, TargetConfig
+from agent_config_bridge.models import BridgeConfig, Component, LinkMode, Platform, Product, TargetConfig
+from agent_config_bridge.path_safety import is_directory_reparse_point
 from agent_config_bridge.planner import (
     Action,
     Disposition,
     Operation,
     SyncPlan,
+    _gemini_plugins_parent_is_safe,
     build_plan,
     desired_mcp_servers,
-    plan_codex_mcp,
+    plan_leaf_mcp,
 )
 from agent_config_bridge.platforms import current_platform
 from agent_config_bridge.provenance import write_instruction_dir_markers, write_skill_root_marker
-from agent_config_bridge.renderer import RenderedMarketplace, render_marketplace
+from agent_config_bridge.renderer import RenderedMarketplace, render_gemini_hook_package, render_marketplace
 from agent_config_bridge.schedule_store import RenderedScheduleSet, remove_schedule_set, render_schedule_set
 from agent_config_bridge.schedules import discover_schedules
 from agent_config_bridge.settings import (
@@ -48,16 +56,19 @@ from agent_config_bridge.settings import (
 )
 from agent_config_bridge.state import (
     BridgeStateError,
+    HookPluginState,
     InstructionStateEntry,
     SettingsState,
     SettingStateEntry,
     SkillStateEntry,
     effective_link_mode,
     find_orphaned_target_states,
+    read_hook_plugin_state,
     read_instruction_state,
     read_mcp_leaf_state,
     read_settings_state,
     read_skill_state,
+    write_hook_plugin_state,
     write_instruction_state,
     write_mcp_leaf_state,
     write_settings_state,
@@ -406,6 +417,16 @@ def apply_plan(config: BridgeConfig, inventory: CatalogInventory, plan: SyncPlan
                         action.name,
                     ),
                 )
+            elif action.component is Component.HOOKS:
+                backup = _apply_gemini_hook_plugin(
+                    config,
+                    inventory,
+                    resolved,
+                    _patch_target(targets_by_name, action),
+                    action,
+                    action.source_digest,
+                    host_platform,
+                )
             else:
                 backup = apply_copy(
                     action.source,
@@ -453,6 +474,12 @@ def apply_plan(config: BridgeConfig, inventory: CatalogInventory, plan: SyncPlan
                     ),
                 )
             else:
+                if (
+                    action.component is Component.HOOKS
+                    and target.product is Product.GEMINI
+                    and not _gemini_plugins_parent_is_safe(target)
+                ):
+                    raise ApplyError(f"plugins parent changed to an unsupported type after planning: {action.target}")
                 backup = apply_remove(
                     action.destination,
                     mode=action.link_mode,
@@ -463,6 +490,8 @@ def apply_plan(config: BridgeConfig, inventory: CatalogInventory, plan: SyncPlan
                     target_name=action.target,
                     windows_path_semantics=windows_path_semantics,
                 )
+                if action.component is Component.HOOKS:
+                    write_hook_plugin_state(config, target, None)
             if backup is not None:
                 backups.append(backup)
         else:  # pragma: no cover - guarded by the Operation enum
@@ -474,6 +503,11 @@ def apply_plan(config: BridgeConfig, inventory: CatalogInventory, plan: SyncPlan
         if target.enabled:
             desired_skills = resolved.skills_for_target(target)
             write_skill_state(config, target, desired_skills)
+            if target.product is Product.GEMINI and (
+                Component.HOOKS not in target.components or not resolved.hooks_for_target(target)
+            ):
+                # Reconciles the already-absent NOOP; a plan conflict never reaches here.
+                write_hook_plugin_state(config, target, None)
             desired_instructions = _desired_instruction_entries(config, target, resolved)
             write_instruction_state(config, target, desired_instructions)
             # The marker is legibility metadata, not sync state: a squatted or
@@ -574,6 +608,77 @@ def _apply_target_settings(
         write_settings_state(config, target, next_state)
 
 
+def _apply_gemini_hook_plugin(
+    config: BridgeConfig,
+    inventory: CatalogInventory,
+    resolved: ResolvedInventory,
+    target: TargetConfig,
+    action: Action,
+    source_digest: str,
+    host_platform: Platform,
+) -> Path | None:
+    """Install or update the agy hook plugin from a fresh render, never from raw catalog/hooks.
+
+    ``action.source`` is nominal; ``apply_copy`` re-checks the rendered package digest
+    against the planned one, so bytes that were not reviewed in the plan are never installed.
+    """
+
+    if target.product is not Product.GEMINI:
+        raise ApplyError(f"hooks copy action is only valid for gemini targets: {action.target}")
+    if action.source_id is None:
+        raise ApplyError(f"hooks copy action is missing ownership data: {action.target}")
+    previous_state = read_hook_plugin_state(config, target)
+    creating = action.disposition is Disposition.CREATE
+    if creating:
+        # Checkpoint ownership before the directory exists so a crash never leaves an unowned copy.
+        write_hook_plugin_state(config, target, HookPluginState(GEMINI_HOOK_PLUGIN_NAME, GEMINI_HOOK_SOURCE_ID))
+    try:
+        with tempfile.TemporaryDirectory(prefix="agentbridge-gemini-hooks-") as staging:
+            package = Path(staging) / GEMINI_HOOK_PLUGIN_NAME
+            render_gemini_hook_package(
+                resolved.hooks_for_target(target), inventory.hook_version, resolved.report, package
+            )
+            if not _gemini_plugins_parent_is_safe(target):
+                raise ApplyError(f"plugins parent changed to an unsupported type after planning: {action.target}")
+            return apply_copy(
+                package,
+                action.destination,
+                source_id=action.source_id,
+                source_digest=source_digest,
+                state_dir=config.state_dir,
+                target_name=action.target,
+                update=action.disposition is Disposition.UPDATE,
+                previous_mode=LinkMode.COPY,
+                windows_path_semantics=(host_platform is Platform.WINDOWS or target.platform is Platform.WINDOWS),
+            )
+    except BaseException:
+        if _gemini_plugins_parent_is_safe(target):
+            # Never list or delete through a plugins/ that was swapped for a link after planning.
+            _remove_staging_directories(action.destination)
+        if creating:
+            marker = read_managed_marker(action.destination)
+            if marker is None or marker["installed_digest"] != source_digest:
+                write_hook_plugin_state(config, target, previous_state)
+        raise
+
+
+def _remove_staging_directories(destination: Path) -> None:
+    """Remove interrupted apply_copy staging siblings so agy never scans a half-written plugin."""
+
+    staging_name = re.compile(rf"\.{re.escape(destination.name)}\.agentbridge\.[0-9a-f]{{32}}\.tmp")
+    try:
+        names = os.listdir(destination.parent)
+    except OSError:
+        return
+    for name in names:
+        candidate = destination.parent / name
+        if candidate == destination or staging_name.fullmatch(name) is None:
+            continue
+        if candidate.is_symlink() or not candidate.is_dir() or is_directory_reparse_point(candidate):
+            continue
+        shutil.rmtree(candidate, ignore_errors=True)
+
+
 def _patch_target(targets_by_name: dict[str, TargetConfig], action: Action) -> TargetConfig:
     target = targets_by_name.get(action.target)
     if target is None:
@@ -588,13 +693,13 @@ def _apply_target_mcp(
     target: TargetConfig,
     action: Action,
 ) -> None:
-    """Apply owned Codex ``mcp_servers`` leaves and record their separate ownership."""
+    """Apply owned Codex or gemini MCP leaves and record their separate ownership."""
 
     if action.source_digest is None:
         raise ApplyError(f"MCP action has no source digest: {action.target}")
     previous_state = read_mcp_leaf_state(config, target)
     servers = desired_mcp_servers(target, resolved, discover_mcp_servers(inventory.root))
-    mcp_plan = plan_codex_mcp(config, target, servers)
+    mcp_plan = plan_leaf_mcp(config, target, servers)
     if mcp_leaves_digest(mcp_plan.desired) != action.source_digest:
         raise ApplyError(f"MCP server sources changed after planning: {target.name}")
     result = apply_settings_patch(mcp_plan)

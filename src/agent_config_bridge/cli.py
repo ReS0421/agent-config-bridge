@@ -70,7 +70,12 @@ from agent_config_bridge.planner import (
     desired_mcp_servers,
     plan_claude_mcp,
 )
-from agent_config_bridge.platforms import UnsupportedPlatformError, current_platform, scope_product_home_environment
+from agent_config_bridge.platforms import (
+    UnsupportedPlatformError,
+    current_platform,
+    product_command,
+    scope_product_home_environment,
+)
 from agent_config_bridge.renderer import RenderError, render_marketplace
 from agent_config_bridge.retention import (
     RetentionApplyStopped,
@@ -1536,7 +1541,7 @@ def _validate_registration_executable(target: TargetConfig, commands: tuple[Comm
     if not commands:
         return
     planned = _registration_command_executable(target, commands)
-    default = "codex" if target.product is Product.CODEX else "claude"
+    default = product_command(target.product)
     expected = str(validate_vendor_executable(target, target.executable)) if target.executable is not None else default
     if planned != expected:
         raise ConfigError(f"target {target.name!r}: registration command executable changed after planning")

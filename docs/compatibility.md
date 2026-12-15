@@ -91,6 +91,7 @@ database.
 | Codex Desktop       | Native PowerShell or WSL2 agent mode                   | No native Linux Desktop target documented | WSL2 agent mode uses a Linux target                       | Uses the active Codex environment                                   |
 | Claude Code CLI     | Targeted                                               | Targeted                                  | Targeted as a separate Linux home                         | Custom `CLAUDE_CONFIG_DIR` is modeled through `config_home`         |
 | Claude Code Desktop | Local sessions targeted; SSH is a separate remote home | Linux beta Local sessions targeted        | Desktop WSL sessions exist, but Plugins are not available | Plugins are available in Local/SSH, not Remote (cloud)/WSL sessions |
+| Antigravity CLI (`agy`, `gemini`) | Targeted for Instructions, Hooks, MCP; Windows hook shell unverified | Targeted | Targeted as a separate Linux home | Target-local plugin directory under `<config_home>/plugins/`; no registration |
 
 Codex Desktop for Windows can use native PowerShell or a WSL2 agent environment.
 When WSL2 is selected, configure a Linux target: Linux paths, link behavior, and
@@ -269,6 +270,27 @@ configuration that selects `mcp` or a catalog with `mcp/` governance refs, and
 they never read or write `mcp.json`; a downgrade therefore cannot erase MCP
 ownership, and an upgrade needs no migration.
 
+### Antigravity CLI (`gemini`)
+
+`product = "gemini"` targets `<user_home>/.gemini/config` (`config_home` must
+equal it; use a separate `user_home` to isolate another agy installation) and
+selects only `instructions`, `hooks`, and `mcp`
+([ADR-0010](adr/0010-add-antigravity-gemini-product.md)).
+
+- Destination: owned `mcpServers.<name>` entries in
+  `<config_home>/mcp_config.json`, written by `apply` with the JSON owned-leaf
+  engine (`LeafMcpLayout` for `mcpServers`). `http` renders as `serverUrl`,
+  `stdio` as `command`/`args`. Manifests with `env_vars` or
+  `bearer_token_env_var` are rejected for gemini targets.
+- `disabled` is an unowned product leaf, like Codex `tools`: it is ignored while
+  the server is declared and removed together with the table on deselection.
+  `doctor` warns `mcp.disabled` (server names only) when an owned entry has it
+  set to true.
+- Adopt/release work as for Codex; the hint for an unowned conflicting entry
+  comes from `doctor` `mcp.unowned-conflict`.
+- When `mcp` is not selected and nothing is owned, `mcp_config.json` is never
+  read.
+
 ## Instructions
 
 Instructions share a file lifecycle, not a cross-product syntax. Canonical
@@ -332,6 +354,16 @@ update or deselection creates a verified, non-destructive backup below
 bounded generated-state pruning and do not authorize replacement of live
 unmanaged content.
 
+### Antigravity CLI (`gemini`)
+
+`instructions/<bundle>/gemini/GEMINI.md` is delivered as
+`<config_home>/GEMINI.md`, owned whole like Codex `AGENTS.md` with the same
+conflict, drift, and backup rules. The Bridge never writes
+`<config_home>/AGENTS.md` or `~/.gemini/GEMINI.md`; `doctor` warns when
+`<config_home>/AGENTS.md` is non-empty (it follows symlinks as agy does and never
+opens devices or FIFOs), because agy loads it as always-on policy beside the
+owned file.
+
 ## Plugins and marketplaces
 
 The package concepts are similar, but the contracts are not interchangeable:
@@ -389,6 +421,54 @@ All Hook bundles selected for a product are packaged into the synthetic
 `agent-config-bridge-hooks` Plugin. A non-empty Hook catalog requires
 `catalog/hooks/.version`; bump that strict SemVer whenever the generated Hook
 package changes.
+
+### Antigravity CLI (`gemini`)
+
+agy hooks are not the Codex or Claude Code format and are never translated.
+Hook artifacts supply `gemini/hooks.json` (one group named after the hook, the
+six documented events, `command` handlers with `type`/`command`/`timeout`
+only, finite positive timeout, no plugin-root variable, no control characters;
+`gemini/scripts` must be a real directory and `gemini/hooks.json` a regular
+file). The selected artifacts are merged into the target-local plugin
+`<config_home>/plugins/agent-config-bridge-hooks/`, versioned by
+`catalog/hooks/.version`: when the rendered content differs from an owned
+installed plugin whose `plugin.json` `version` still equals that file, `plan`
+reports a conflict ("hook plugin content changed without a catalog/hooks/.version
+bump"); an unreadable installed `plugin.json` (bounded, `lstat`-checked) is also
+a conflict. A version bump makes the change an update. There is no product
+registration and no marketplace preflight; `settings.json` hook checks are
+skipped for gemini.
+
+Scripts install at
+`<config_home>/plugins/agent-config-bridge-hooks/scripts/<hook>/<file>`. agy sets
+no plugin-root variable and runs commands with the workspace as the working
+directory, so commands must use an absolute or `$HOME`-based path, for example
+`$HOME/.gemini/config/plugins/agent-config-bridge-hooks/scripts/<hook>/<file>`
+(stable because `config_home` is fixed), and must call an interpreter
+explicitly (`sh`, `python3`): the tree digest does not cover file modes, so an
+executable bit is not guaranteed.
+
+In governance audit mode, a gemini-only hook (only `gemini/hooks.json`) makes
+the Codex and Claude Code hook targets fail the plan, and adding a gemini hooks
+target requires every selected hook to ship `gemini/hooks.json`. Use
+required-mode governance with per-target hook selection for mixed catalogs.
+
+Ownership requires both the provenance marker in the plugin directory and
+`state/targets/<target>/hook-plugin.json`. An unmarked directory, a foreign
+`source_id`, a marker without state, drift, or a symlinked or reparse-point
+`config_home` or `plugins/` is a conflict. `apply` re-renders and verifies the
+planned digest, re-checks `plugins/` before writing, and removes interrupted
+staging directories only when `plugins/` is safe. The tree digest covers file
+names and bytes, not modes (as for Skills). Replaced or removed copies are
+backed up under `state_dir/backups/<target>/`, which retention excludes from
+pruning; these hook-plugin backups are never pruned, so they grow by one copy
+per update.
+
+The Bridge never writes `<config_home>/hooks.json`, where Orca keeps its
+`orca-status` group, and reads it only in `doctor` (bounded, presence of
+`orca-status` only, `O_NOFOLLOW`/`O_NONBLOCK`), never its values. Changing an
+existing target name to or from `gemini` fails closed with the "restore the
+previous target identity" error.
 
 ## Schedules
 
@@ -548,6 +628,19 @@ reconcile it to empty.
   Linux beta Local sessions, but unavailable in Remote (cloud) and WSL sessions.
 - Product cloud state, organization-managed Plugins, and managed policy layers
   are not writable local bridge targets.
+- In governance audit mode a gemini-only hook fails the Codex and Claude Code
+  hook targets, and a gemini hooks target requires every selected hook to ship
+  `gemini/hooks.json`; prefer required-mode governance with per-target
+  selection.
+- `gemini` targets have no `settings` (agy's `antigravity-cli/settings.json` is
+  never written), no `skills` component (Skills arrive through a Codex target's
+  `~/.agents/skills`), and no check that agy has the hook plugin enabled.
+  Verified with agy 1.5.30 in a sandbox `HOME`: a plugin directory with
+  `plugin.json` and `hooks.json` is auto-discovered and passes
+  `agy plugin validate`, and `agy mcp add` writes
+  `{"mcpServers":{"<n>":{"disabled":false,"serverUrl":...}}}`. Not yet
+  verified (needs login): hook firing, `GEMINI.md` loading, reading
+  `~/.agents/skills`, the Windows hook shell, and the Windows launcher type.
 
 ## Official references
 

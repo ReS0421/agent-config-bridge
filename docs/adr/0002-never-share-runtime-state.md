@@ -10,6 +10,10 @@ unowned and are never compared or shared; they are removed only together with
 a removed MCP server table, because Codex cannot load a server table that holds
 nothing else.
 
+Amended by [ADR-0010](0010-add-antigravity-gemini-product.md): `gemini`
+allowlisted destinations (`<config_home>/GEMINI.md`, the hook plugin directory,
+and owned `mcpServers` entries in `<config_home>/mcp_config.json`).
+
 ## Context
 
 Codex and Claude product homes contain both declarative customization and mutable

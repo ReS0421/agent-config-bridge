@@ -12,6 +12,7 @@ from types import TracebackType
 from typing import Any, BinaryIO
 
 from agent_config_bridge.filesystem import read_managed_marker, tree_digest
+from agent_config_bridge.gemini_hooks import GEMINI_HOOK_PLUGIN_NAME, GEMINI_HOOK_SOURCE_ID
 from agent_config_bridge.models import BridgeConfig, RetentionConfig
 from agent_config_bridge.renderer import (
     RenderError,
@@ -627,6 +628,13 @@ def _scan_skill_backups(
                         )
                     )
                 continue
+            if (
+                skill_entry.name == GEMINI_HOOK_PLUGIN_NAME
+                and _valid_named_directory(skill_entry, _OWNER_NAME)
+                and _is_gemini_hook_backup_group(skill_path)
+            ):
+                excluded.append(skill_path)
+                continue
             if not _valid_named_directory(skill_entry, _OWNER_NAME):
                 blockers.append(
                     RetentionBlocker(
@@ -644,6 +652,30 @@ def _scan_skill_backups(
             groups[(target_entry.name, skill_entry.name)] = snapshots
             total_bytes += sum(snapshot.bytes for snapshot in snapshots)
     return groups, total_bytes
+
+
+def _is_gemini_hook_backup_group(root: Path) -> bool:
+    """Return whether every snapshot carries the gemini hook plugin marker.
+
+    Independent of current config targets so backups of a removed or renamed
+    gemini target do not block pruning; any other content stays a blocker.
+    """
+
+    try:
+        with os.scandir(root) as iterator:
+            snapshots = [Path(entry.path) for entry in iterator]
+    except OSError:
+        return False
+    for snapshot in snapshots:
+        try:
+            if not stat.S_ISDIR(snapshot.lstat().st_mode):
+                return False
+        except OSError:
+            return False
+        marker = read_managed_marker(snapshot)
+        if marker is None or marker.get("source_id") != GEMINI_HOOK_SOURCE_ID:
+            return False
+    return True
 
 
 def _scan_backup_group(

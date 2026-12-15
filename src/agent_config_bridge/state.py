@@ -12,13 +12,15 @@ from pathlib import Path
 from typing import Any
 
 from agent_config_bridge.catalog import Artifact, CatalogInventory, is_windows_portable_path_component
-from agent_config_bridge.mcp import CODEX_SERVER_KEYS
+from agent_config_bridge.gemini_hooks import GEMINI_HOOK_PLUGIN_NAME, GEMINI_HOOK_SOURCE_ID
+from agent_config_bridge.mcp import CODEX_MCP_LAYOUT, LEAF_MCP_PRODUCTS, LeafMcpLayout, leaf_mcp_layout
 from agent_config_bridge.models import BridgeConfig, Component, LinkMode, Platform, Product, TargetConfig
 from agent_config_bridge.path_safety import path_comparison_key
 from agent_config_bridge.platforms import product_home_environment_unsets
 
 __all__ = [
     "BridgeStateError",
+    "HookPluginState",
     "InstructionStateEntry",
     "RegistrationState",
     "SchedulerState",
@@ -28,10 +30,12 @@ __all__ = [
     "desired_plugin_names",
     "effective_link_mode",
     "find_orphaned_target_states",
+    "hook_plugin_state_path",
     "instruction_state_path",
     "McpState",
     "mcp_state_path",
     "read_claude_mcp_ownership",
+    "read_hook_plugin_state",
     "read_instruction_state",
     "read_mcp_leaf_state",
     "read_mcp_state",
@@ -47,6 +51,7 @@ __all__ = [
     "skill_root_for_target",
     "skill_state_path",
     "write_claude_mcp_ownership",
+    "write_hook_plugin_state",
     "write_instruction_state",
     "write_mcp_leaf_state",
     "write_mcp_state",
@@ -103,7 +108,7 @@ class RegistrationState:
 class McpState:
     """MCP server ownership for one target (ADR-0009), kept in ``mcp.json``.
 
-    ``leaves`` records owned Codex ``mcp_servers`` leaves and the containers
+    ``leaves`` records owned Codex ``mcp_servers`` or gemini ``mcpServers`` leaves and the containers
     the Bridge created or adopted. ``claude_servers`` records ``(name,
     spec_digest)`` pairs for Claude Code user-scope servers registered or
     adopted by the Bridge. Plugin registration state never holds MCP
@@ -147,6 +152,14 @@ class SchedulerState:
     config_path: str
 
 
+@dataclass(frozen=True, slots=True)
+class HookPluginState:
+    """Ownership proof for the gemini hook plugin directory; digests live in its marker."""
+
+    name: str
+    source_id: str
+
+
 def desired_plugin_names(
     target: TargetConfig,
     inventory: CatalogInventory,
@@ -159,6 +172,9 @@ def desired_plugin_names(
     non-empty, so a fully gated-out target deregisters it on reconcile.
     """
 
+    if target.product is Product.GEMINI:
+        # Gemini hooks are a target-local managed copy, never a registered marketplace plugin.
+        return ()
     names: list[str] = []
     if Component.PLUGINS in target.components:
         names.extend(artifact.name for artifact in inventory.plugins)
@@ -177,6 +193,12 @@ def registration_marketplace_source(config: BridgeConfig, target: TargetConfig) 
     """Return the normalized stable marketplace source recorded for a target."""
 
     return _path_identity(config.state_dir / "marketplace", target.platform)
+
+
+def hook_plugin_state_path(config: BridgeConfig, target: TargetConfig) -> Path:
+    """Return the validated per-target gemini hook-plugin ownership record path."""
+
+    return _state_path(config, target, "hook-plugin.json")
 
 
 def skill_state_path(config: BridgeConfig, target: TargetConfig) -> Path:
@@ -414,6 +436,7 @@ def read_mcp_state(config: BridgeConfig, target: TargetConfig) -> McpState:
             raise BridgeStateError(f"MCP ownership state is a broken symlink: {path}")
         return McpState(leaves=SettingsState(file_created=False, created_containers=(), entries=()))
     payload = _read_state_payload(path, "MCP ownership state")
+    layout = leaf_mcp_layout(target.product) if target.product in LEAF_MCP_PRODUCTS else CODEX_MCP_LAYOUT
     leaves = _parse_leaf_state(
         payload,
         path,
@@ -421,8 +444,8 @@ def read_mcp_state(config: BridgeConfig, target: TargetConfig) -> McpState:
         target,
         _mcp_identity(target),
         entries_key="mcp_leaves",
-        valid_entry=_is_valid_mcp_leaf,
-        valid_container=lambda container: container[0] == "mcp_servers" and len(container) <= 2,
+        valid_entry=_mcp_leaf_validator(layout),
+        valid_container=lambda container: container[0] == layout.container and len(container) <= 2,
     )
     raw_claude = payload.get("claude_servers")
     if not isinstance(raw_claude, dict) or not all(
@@ -435,13 +458,15 @@ def read_mcp_state(config: BridgeConfig, target: TargetConfig) -> McpState:
         raise BridgeStateError(f"invalid Claude MCP server ownership in MCP ownership state: {path}")
     if raw_claude and target.product is not Product.CLAUDE_CODE:
         raise BridgeStateError(f"Claude MCP server ownership recorded for a non-Claude target: {path}")
-    if leaves.entries and target.product is not Product.CODEX:
-        raise BridgeStateError(f"Codex MCP leaf ownership recorded for a non-Codex target: {path}")
+    if leaves.entries and target.product not in LEAF_MCP_PRODUCTS:
+        raise BridgeStateError(
+            f"MCP leaf ownership recorded for a target whose product has no owned MCP leaves: {path}"
+        )
     return McpState(leaves=leaves, claude_servers=tuple(sorted(raw_claude.items())))
 
 
 def read_mcp_leaf_state(config: BridgeConfig, target: TargetConfig) -> SettingsState:
-    """Read owned Codex ``mcp_servers`` leaves and Bridge-held containers."""
+    """Read owned Codex or gemini MCP leaves and Bridge-held containers."""
 
     return read_mcp_state(config, target).leaves
 
@@ -452,15 +477,18 @@ def read_claude_mcp_ownership(config: BridgeConfig, target: TargetConfig) -> tup
     return read_mcp_state(config, target).claude_servers
 
 
-def _is_valid_mcp_leaf(source_id: str, path: tuple[str, ...]) -> bool:
-    name = source_id.removeprefix("mcp/")
-    return (
-        source_id.startswith("mcp/")
-        and _ARTIFACT_NAME.fullmatch(name) is not None
-        and len(path) == 3
-        and path[:2] == ("mcp_servers", name)
-        and path[2] in CODEX_SERVER_KEYS
-    )
+def _mcp_leaf_validator(layout: LeafMcpLayout) -> Callable[[str, tuple[str, ...]], bool]:
+    def valid(source_id: str, path: tuple[str, ...]) -> bool:
+        name = source_id.removeprefix("mcp/")
+        return (
+            source_id.startswith("mcp/")
+            and _ARTIFACT_NAME.fullmatch(name) is not None
+            and len(path) == 3
+            and path[:2] == (layout.container, name)
+            and path[2] in layout.server_keys
+        )
+
+    return valid
 
 
 def _read_leaf_state(
@@ -677,7 +705,7 @@ def write_mcp_state(config: BridgeConfig, target: TargetConfig, state: McpState)
 
 
 def write_mcp_leaf_state(config: BridgeConfig, target: TargetConfig, leaves: SettingsState) -> None:
-    """Record owned Codex MCP leaves, keeping any Claude registration ownership."""
+    """Record owned Codex or gemini MCP leaves, keeping any Claude registration ownership."""
 
     current = read_mcp_state(config, target)
     write_mcp_state(config, target, McpState(leaves=leaves, claude_servers=current.claude_servers))
@@ -692,6 +720,52 @@ def write_claude_mcp_ownership(
 
     current = read_mcp_state(config, target)
     write_mcp_state(config, target, McpState(leaves=current.leaves, claude_servers=tuple(sorted(servers))))
+
+
+def read_hook_plugin_state(config: BridgeConfig, target: TargetConfig) -> HookPluginState | None:
+    """Read the gemini hook-plugin ownership record, or ``None`` when absent."""
+
+    path = hook_plugin_state_path(config, target)
+    if not path.exists():
+        if path.is_symlink():
+            raise BridgeStateError(f"hook plugin ownership state is a broken symlink: {path}")
+        return None
+    payload = _read_state_payload(path, "hook plugin ownership state")
+    try:
+        if (
+            type(payload["schema_version"]) is not int
+            or payload["schema_version"] != 1
+            or payload["target"] != target.name
+        ):
+            raise ValueError("schema version or target does not match")
+        _require_identity(payload, _hook_plugin_identity(target), path)
+        if payload["plugin"] != GEMINI_HOOK_PLUGIN_NAME or payload["source_id"] != GEMINI_HOOK_SOURCE_ID:
+            raise ValueError("plugin or source does not match")
+    except (KeyError, ValueError) as exc:
+        raise BridgeStateError(f"invalid hook plugin ownership state: {path}") from exc
+    return HookPluginState(name=GEMINI_HOOK_PLUGIN_NAME, source_id=GEMINI_HOOK_SOURCE_ID)
+
+
+def write_hook_plugin_state(config: BridgeConfig, target: TargetConfig, state: HookPluginState | None) -> None:
+    """Atomically record or clear the gemini hook-plugin ownership record."""
+
+    path = hook_plugin_state_path(config, target)
+    if state is None:
+        _remove_state_document(path, "hook plugin ownership state")
+        return
+    if state.name != GEMINI_HOOK_PLUGIN_NAME or state.source_id != GEMINI_HOOK_SOURCE_ID:
+        raise BridgeStateError(f"refusing to record unexpected hook plugin ownership: {path}")
+    _write_state_document(
+        path,
+        {
+            "schema_version": 1,
+            "target": target.name,
+            "identity": _hook_plugin_identity(target),
+            "plugin": state.name,
+            "source_id": state.source_id,
+        },
+        "hook plugin ownership state",
+    )
 
 
 def write_scheduler_state(
@@ -785,11 +859,17 @@ def effective_link_mode(mode: LinkMode, platform: Platform) -> LinkMode:
     return LinkMode.COPY if platform is Platform.WINDOWS else LinkMode.SYMLINK
 
 
-def skill_root_for_target(target: TargetConfig) -> Path:
-    """Return the standalone Skill discovery root one target deploys into."""
+def skill_root_for_target(target: TargetConfig) -> Path | None:
+    """Return the standalone Skill discovery root one target deploys into.
+
+    A gemini target has no Skill root: agy reads the Codex ``~/.agents/skills``
+    projection instead.
+    """
 
     if target.product is Product.CODEX:
         return target.user_home / ".agents" / "skills"
+    if target.product is Product.GEMINI:
+        return None
     return target.config_home / "skills"
 
 
@@ -824,6 +904,7 @@ def find_orphaned_target_states(config: BridgeConfig) -> tuple[str, ...]:
                 "scheduler.json",
                 "instructions.json",
                 "mcp.json",
+                "hook-plugin.json",
             )
         )
         if has_state and candidate.name not in enabled_names:
@@ -833,6 +914,11 @@ def find_orphaned_target_states(config: BridgeConfig) -> tuple[str, ...]:
 
 def _skill_identity(target: TargetConfig) -> dict[str, str]:
     skill_root = skill_root_for_target(target)
+    if skill_root is None:
+        raise BridgeStateError(
+            f"target {target.name!r} has no Skill root; restore the previous product and reconcile "
+            "with components=[] before switching this target to gemini"
+        )
     return {
         "product": target.product.value,
         "platform": target.platform.value,
@@ -861,6 +947,8 @@ def _mcp_identity(target: TargetConfig) -> dict[str, str]:
 
     if target.product is Product.CODEX:
         mcp_file = target.config_home / "config.toml"
+    elif target.product is Product.GEMINI:
+        mcp_file = target.config_home / "mcp_config.json"
     elif product_home_environment_unsets(target):
         mcp_file = target.user_home / ".claude.json"
     else:
@@ -886,6 +974,14 @@ def _scheduler_identity(target: TargetConfig) -> dict[str, str]:
         "product": target.product.value,
         "platform": target.platform.value,
         "user_home": _path_identity(target.user_home, target.platform),
+        "config_home": _path_identity(target.config_home, target.platform),
+    }
+
+
+def _hook_plugin_identity(target: TargetConfig) -> dict[str, str]:
+    return {
+        "product": target.product.value,
+        "platform": target.platform.value,
         "config_home": _path_identity(target.config_home, target.platform),
     }
 

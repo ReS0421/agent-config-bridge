@@ -110,6 +110,9 @@ is 9.6 KB, well inside the 24 KB per-file limit.
    `<user_home>/.gemini/GEMINI.md` and `<config_home>/AGENTS.md` are never
    written. `doctor` warns when `<config_home>/AGENTS.md` is non-empty,
    because agy loads it as always-on policy next to the owned `GEMINI.md`.
+   Catalog validation rejects a `gemini/GEMINI.md` larger than 24,000 bytes,
+   because agy demotes larger files to an on-demand pointer, which would
+   silently drop always-on policy.
 3. **Hooks.** agy hook documents come only from each hook artifact's
    `gemini/hooks.json`, written in agy's own schema: one group key with agy
    event names. `common/` and the other products' documents are never
@@ -117,8 +120,13 @@ is 9.6 KB, well inside the 24 KB per-file limit.
    translations. Commands use absolute or `$HOME`-based paths, because agy is
    not documented to set a plugin-root variable. The renderer merges every
    selected artifact into one product plugin, `agent-config-bridge-hooks`,
-   which is versioned by `catalog/hooks/.version` like the other two products
-   (ADR-0003).
+   which is versioned by `catalog/hooks/.version` (ADR-0003). The rule is
+   enforced in `plan`: when an owned installed plugin's digest differs from
+   the newly rendered digest and its `plugin.json` `version` still equals
+   `catalog/hooks/.version`, the action is a conflict ("hook plugin content
+   changed without a catalog/hooks/.version bump"); an unreadable installed
+   `plugin.json` (bounded, `lstat`-checked) is also a conflict. A version bump
+   is an update.
    - `apply` installs the plugin as `<config_home>/plugins/agent-config-bridge-hooks/`
      and keeps a provenance marker. A directory there without the marker is
      an unowned conflict.
@@ -158,6 +166,54 @@ is 9.6 KB, well inside the 24 KB per-file limit.
    - A skill that targets `gemini` is delivered through the Codex projection.
      `doctor` warns when the host has no Codex target that projects it.
 
+## Implementation notes
+
+Facts settled while building the product; they refine the Decision above.
+
+- **config_home.** A `gemini` target's `config_home` must equal
+  `<user_home>/.gemini/config`; config load rejects any other value. Isolate a
+  separate agy installation with its own `user_home`.
+- **`disabled` is unowned.** In `mcp_config.json`, `disabled` is an unowned
+  product leaf, like Codex `tools` (ADR-0009): ignored while the server is
+  declared, and removed with the table on deselection. `agy mcp add` writes
+  `disabled: false`, and the user or IDE may toggle it, so owning it would turn
+  a user toggle into DRIFT. `doctor` warns `mcp.disabled` (server names only)
+  when an owned entry has it true. The adopt/release hint for an unowned
+  conflicting entry comes from `doctor` `mcp.unowned-conflict`. With `mcp` not
+  selected and nothing owned, `mcp_config.json` is never read.
+- **Per-target hook set.** The plugin contains only the hooks selected for that
+  target. Ownership requires both the provenance marker in the plugin directory
+  and `state/targets/<target>/hook-plugin.json`. An unmarked directory, a
+  foreign `source_id`, a marker without state, drift, or a symlinked or
+  reparse-point `config_home` or `plugins/` is a conflict. `apply` re-renders
+  and verifies the planned digest, re-checks `plugins/` before writing, and
+  removes interrupted staging directories only when `plugins/` is safe. The
+  tree digest covers names and bytes, not file modes (as for Skills). Backups
+  are excluded from retention pruning. Switching an existing target name to or
+  from `gemini` fails closed with the "restore the previous target identity"
+  error.
+- **Hook schema allowlist.** Exactly one group, named after the hook; the six
+  documented events; `command` handlers with `type`, `command`, and `timeout`
+  only (finite positive timeout); no plugin-root variable; no control
+  characters. `gemini/scripts` must be a real directory and `gemini/hooks.json`
+  a regular file.
+- **Doctor.** Never edits or reports values of Orca's `hooks.json`; it reports
+  only whether an `orca-status` group exists (bounded read, `O_NOFOLLOW`,
+  `O_NONBLOCK`). It warns on a non-empty `<config_home>/AGENTS.md` (follows
+  symlinks like agy, never opens devices or FIFOs). `skills.gemini-projection`
+  warns when gemini-targeted skills are missing from a same-platform Codex
+  `.agents/skills`. Marketplace preflight and `settings.json` hook checks are
+  skipped for gemini.
+- **Never written by the Bridge:** `<config_home>/hooks.json`,
+  `<config_home>/AGENTS.md`, `~/.gemini/antigravity-cli/settings.json`, and
+  `~/.gemini/GEMINI.md`.
+- **Verified with agy 1.5.30 in a sandbox `HOME`** (Verification items 1 and 5,
+  partially): a plugin directory with `plugin.json` and `hooks.json` is
+  auto-discovered and passes `agy plugin validate`; `agy mcp add` writes
+  `{"mcpServers":{"<n>":{"disabled":false,"serverUrl":...}}}`. Not yet verified
+  (needs login): hook firing, `GEMINI.md` loading, `~/.agents/skills` reading,
+  the Windows hook shell, and the Windows launcher type.
+
 ## Consequences
 
 ### Positive
@@ -176,8 +232,8 @@ is 9.6 KB, well inside the 24 KB per-file limit.
   policy is in one file, bounded by the 20,000-token budget.
 - agy loads the plugin directory. A plugin-enablement switch in agy's own
   `config.json` could disable it, and the Bridge does not own that switch.
-  `doctor` checks that the plugin is loaded only when agy offers a
-  non-interactive way to list plugins.
+  `agy plugin list --json` exists (verified in a sandbox), but `doctor` does
+  not call it yet, so it reports that enablement is not verified.
 
 ### Security
 
@@ -185,7 +241,7 @@ is 9.6 KB, well inside the 24 KB per-file limit.
   The git-ops rules in `GEMINI.md` remain the primary control, as they are for
   the other products.
 - The Agent Organization boundary applies. An agy process started for the
-  organization must use its own home or `config_home`, never ReS's
+  organization must use its own `user_home`, never ReS's
   `~/.gemini/config`. Otherwise the SAMC memory hook copies organization turns
   into SAMC. A SAMC-side guard in the planned `gemini` memory client is a
   separate shared-agent-memory-core change and does not exist yet; this ADR
@@ -199,7 +255,8 @@ agy version for each.
 1. Plugins under `~/.gemini/config/plugins/` load without being registered,
    and the hooks in them fire.
 2. `~/.agents/skills/` is read, and `~/.gemini/skills/` is not.
-3. `~/.gemini/config/GEMINI.md` is always loaded.
+3. `~/.gemini/config/GEMINI.md` is always loaded. The demotion threshold was
+   measured: files above 24,000 bytes become an on-demand pointer.
 4. `serverUrl` works with the loopback SAMC endpoint.
 5. `~/.gemini/config/mcp_config.json` is read by the CLI, not only by the IDE.
 6. The Windows paths are the same layout under `%USERPROFILE%`.
@@ -213,6 +270,24 @@ agy version for each.
 11. Which shell agy uses to run hook commands on Windows, whether `$HOME`
     expands there, and whether a Windows-specific command field exists. One
     rendered `gemini/hooks.json` serves both hosts.
+12. agy accepts the `.agent-config-bridge.json` marker in the plugin
+    directory: `agy plugin validate` passed with it (agy 1.5.30, sandbox).
+    Verified.
+13. agy ignores dot-prefixed staging directories under `plugins/`.
+14. agy picks up changed plugin content after a version bump.
+15. Hook scripts run when the command calls them through an interpreter
+    (`sh`, `python3`), since the digest does not cover file modes.
+16. The Windows agy launcher type (executable, `.cmd`, or other), for
+    `doctor`'s executable check.
+
+## Follow-ups
+
+- A `ProductProfile` capability table to replace the scattered
+  `Product.GEMINI` guards.
+- Move `_gemini_plugins_parent_is_safe` and `_render_gemini_hook_package` into
+  a public `gemini_plugin` module.
+- `LeafMcpLayout` fields for the config path, renderer, and label.
+- A doctor check via `agy plugin list --json`.
 
 ## Related decisions
 

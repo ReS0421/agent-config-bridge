@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from enum import StrEnum
@@ -12,6 +13,7 @@ from pathlib import Path
 
 from agent_config_bridge.catalog import Artifact, CatalogInventory
 from agent_config_bridge.filesystem import managed_copy_digest_matches, read_managed_marker, tree_digest
+from agent_config_bridge.gemini_hooks import GEMINI_HOOK_PLUGIN_NAME, GEMINI_HOOK_SOURCE_ID
 from agent_config_bridge.governance import ResolvedInventory, resolve_inventory
 from agent_config_bridge.instructions import (
     InstructionFile,
@@ -22,25 +24,37 @@ from agent_config_bridge.instructions import (
     instruction_source_id,
 )
 from agent_config_bridge.mcp import (
+    GEMINI_MCP_LAYOUT,
+    LEAF_MCP_PRODUCTS,
     ClaudeMcpPlan,
     McpError,
     McpServer,
     claude_user_config_path,
     codex_owned_table_rules,
-    codex_unowned_server_keys,
     discover_mcp_servers,
+    gemini_mcp_config_path,
+    leaf_mcp_layout,
     mcp_leaves_digest,
+    owned_table_rules,
     read_claude_mcp_servers,
     reconcile_claude_mcp,
     release_hint,
     render_claude_spec,
     render_codex_leaves,
+    render_gemini_leaves,
     server_review,
+    unowned_server_keys,
 )
 from agent_config_bridge.models import BridgeConfig, Component, LinkMode, Platform, Product, Surface, TargetConfig
-from agent_config_bridge.path_safety import path_comparison_key, paths_overlap, read_symlink_target
+from agent_config_bridge.path_safety import (
+    is_directory_reparse_point,
+    path_comparison_key,
+    paths_overlap,
+    read_symlink_target,
+)
 from agent_config_bridge.platforms import (
     current_platform,
+    product_command,
     product_home_environment,
     product_home_environment_unsets,
 )
@@ -49,6 +63,7 @@ from agent_config_bridge.renderer import (
     capture_marketplace_sources,
     marketplace_publish_path,
     published_marketplace_digest,
+    render_gemini_hook_package,
 )
 from agent_config_bridge.schedule_store import (
     read_schedule_set,
@@ -71,6 +86,7 @@ from agent_config_bridge.settings import (
 )
 from agent_config_bridge.state import (
     BridgeStateError,
+    HookPluginState,
     InstructionStateEntry,
     SettingsState,
     SkillStateEntry,
@@ -78,6 +94,7 @@ from agent_config_bridge.state import (
     effective_link_mode,
     find_orphaned_target_states,
     read_claude_mcp_ownership,
+    read_hook_plugin_state,
     read_instruction_state,
     read_mcp_leaf_state,
     read_registration_state,
@@ -96,9 +113,12 @@ __all__ = [
     "build_plan",
     "codex_mcp_removed_approvals",
     "codex_mcp_unowned_keys",
+    "mcp_unowned_keys",
     "desired_mcp_servers",
     "plan_claude_mcp",
     "plan_codex_mcp",
+    "plan_gemini_mcp",
+    "plan_leaf_mcp",
 ]
 
 
@@ -214,8 +234,9 @@ def build_plan(
             "reconcile with components=[] before deleting or changing it"
         )
 
+    marketplace_targets = tuple(target for target in enabled_targets if target.product is not Product.GEMINI)
     if any(
-        Component.PLUGINS in target.components or Component.HOOKS in target.components for target in enabled_targets
+        Component.PLUGINS in target.components or Component.HOOKS in target.components for target in marketplace_targets
     ):
         marketplace_snapshot = capture_marketplace_sources(config, inventory, resolved=resolved)
         build_path = config.state_dir / "builds" / marketplace_snapshot.digest
@@ -230,7 +251,7 @@ def build_plan(
             )
         rendered_component = (
             Component.PLUGINS
-            if any(Component.PLUGINS in target.components for target in enabled_targets)
+            if any(Component.PLUGINS in target.components for target in marketplace_targets)
             else Component.HOOKS
         )
         actions.append(
@@ -251,6 +272,11 @@ def build_plan(
     mcp_commands: list[CommandHint] = []
     for target in enabled_targets:
         windows_path_semantics = host_platform is Platform.WINDOWS or target.platform is Platform.WINDOWS
+        # Read every ownership record for every product so a product switch fails the identity
+        # check even when this product skips the corresponding planning.
+        previous_hook_plugin = read_hook_plugin_state(config, target)
+        read_registration_state(config, target)
+        settings_state = read_settings_state(config, target)
         selected_skill_names: set[str] = set()
         previous_skills = previous_skills_by_target[target.name]
         previous_skills_by_name = {entry.name: entry for entry in previous_skills}
@@ -311,52 +337,60 @@ def build_plan(
                     )
                 )
 
-        settings_state = read_settings_state(config, target)
-        settings_destination = _settings_destination(target)
-        desired_settings = (
-            build_settings_patch(target.product, settings_fragments) if Component.SETTINGS in target.components else ()
-        )
-        previous_settings = _owned_settings(settings_state)
-        settings_plan = plan_settings_patch(
-            target.product,
-            settings_destination,
-            desired_settings,
-            previous_settings,
-        )
-        if settings_plan.changes:
-            actions.append(_settings_action(target, inventory, settings_plan))
-        if Component.SETTINGS in target.components:
-            for fragment in settings_fragments:
-                if fragment.product is target.product:
-                    reviews.append(
-                        f"{target.name}: settings fragment {fragment.path} manages "
-                        f"{len(fragment.leaves)} explicit leaf values in {settings_destination}"
-                    )
+        if target.product is not Product.GEMINI:
+            settings_destination = _settings_destination(target)
+            desired_settings = (
+                build_settings_patch(target.product, settings_fragments)
+                if Component.SETTINGS in target.components
+                else ()
+            )
+            previous_settings = _owned_settings(settings_state)
+            settings_plan = plan_settings_patch(
+                target.product,
+                settings_destination,
+                desired_settings,
+                previous_settings,
+            )
+            if settings_plan.changes:
+                actions.append(_settings_action(target, inventory, settings_plan))
+            if Component.SETTINGS in target.components:
+                for fragment in settings_fragments:
+                    if fragment.product is target.product:
+                        reviews.append(
+                            f"{target.name}: settings fragment {fragment.path} manages "
+                            f"{len(fragment.leaves)} explicit leaf values in {settings_destination}"
+                        )
 
         target_mcp_servers = desired_mcp_servers(target, resolved, mcp_catalog)
-        if target.product is Product.CODEX:
-            codex_mcp_plan = plan_codex_mcp(config, target, target_mcp_servers)
-            if codex_mcp_plan.changes:
-                actions.append(_codex_mcp_action(target, inventory, codex_mcp_plan))
+        if target.product is Product.GEMINI and not (target_mcp_servers or read_mcp_leaf_state(config, target).entries):
+            # Nothing selected and nothing owned: never read agy's mcp_config.json.
+            pass
+        elif target.product in LEAF_MCP_PRODUCTS:
+            leaf_mcp_plan = plan_leaf_mcp(config, target, target_mcp_servers)
+            if leaf_mcp_plan.changes:
+                actions.append(_leaf_mcp_action(target, inventory, leaf_mcp_plan))
+            product_label = "Codex" if target.product is Product.CODEX else target.product.value
             warnings.extend(
-                f"{target.name}: owned Codex MCP server {name} also carries keys the Bridge does not manage: "
+                f"{target.name}: owned {product_label} MCP server {name} also carries keys the Bridge does not manage: "
                 f"{', '.join(safe_key(key) for key in keys)}"
-                for name, keys in codex_mcp_unowned_keys(codex_mcp_plan).items()
+                for name, keys in mcp_unowned_keys(leaf_mcp_plan).items()
             )
-            warnings.extend(
-                f"{target.name}: removing mcp_servers.{name} also deletes its tools approvals ({count})"
-                for name, count in codex_mcp_removed_approvals(codex_mcp_plan).items()
-            )
-        elif target.platform is host_platform:
-            claude_mcp_plan = plan_claude_mcp(config, target, target_mcp_servers)
-            if claude_mcp_plan is not None:
-                actions.append(_claude_mcp_action(target, inventory, claude_mcp_plan))
-                mcp_commands.extend(_claude_mcp_hints(target, claude_mcp_plan))
-        elif target_mcp_servers or read_claude_mcp_ownership(config, target):
-            warnings.append(
-                f"{target.name}: Claude Code MCP registration is omitted on this {host_platform.value} host; "
-                f"run plan/register from the configured {target.platform.value} platform"
-            )
+            if target.product is Product.CODEX:
+                warnings.extend(
+                    f"{target.name}: removing mcp_servers.{name} also deletes its tools approvals ({count})"
+                    for name, count in codex_mcp_removed_approvals(leaf_mcp_plan).items()
+                )
+        elif target.product is Product.CLAUDE_CODE:
+            if target.platform is host_platform:
+                claude_mcp_plan = plan_claude_mcp(config, target, target_mcp_servers)
+                if claude_mcp_plan is not None:
+                    actions.append(_claude_mcp_action(target, inventory, claude_mcp_plan))
+                    mcp_commands.extend(_claude_mcp_hints(target, claude_mcp_plan))
+            elif target_mcp_servers or read_claude_mcp_ownership(config, target):
+                warnings.append(
+                    f"{target.name}: Claude Code MCP registration is omitted on this {host_platform.value} host; "
+                    f"run plan/register from the configured {target.platform.value} platform"
+                )
         reviews.extend(server_review(server, target) for server in target_mcp_servers)
 
         published_schedules = schedule_publish_path(config, target)
@@ -408,7 +442,12 @@ def build_plan(
                 "Desktop scheduler views; run register on the target host to reconcile the minute heartbeat"
             )
 
-        if Component.HOOKS in target.components:
+        if target.product is Product.GEMINI:
+            hook_action, hook_reviews = _plan_gemini_hook_plugin(target, inventory, resolved, previous_hook_plugin)
+            if hook_action is not None:
+                actions.append(hook_action)
+                reviews.extend(hook_reviews)
+        elif Component.HOOKS in target.components:
             # Review the product-wide union actually delivered to this target,
             # not just its own gated set — a same-product sibling target can
             # pull additional hooks into the shared plugin.
@@ -436,10 +475,14 @@ def build_plan(
                 "not Remote (cloud) or WSL sessions"
             )
 
-        if target.platform is not host_platform and (
-            Component.PLUGINS in target.components
-            or Component.HOOKS in target.components
-            or read_registration_state(config, target).plugins
+        if (
+            target.product is not Product.GEMINI
+            and target.platform is not host_platform
+            and (
+                Component.PLUGINS in target.components
+                or Component.HOOKS in target.components
+                or read_registration_state(config, target).plugins
+            )
         ):
             warnings.append(
                 f"{target.name}: plugin registration commands are omitted on this {host_platform.value} host; "
@@ -456,7 +499,13 @@ def build_plan(
 
 
 def _skill_destination(target: TargetConfig) -> Path:
-    return skill_root_for_target(target)
+    root = skill_root_for_target(target)
+    if root is None:
+        raise BridgeStateError(
+            f"target {target.name!r} has no Skill root; restore the previous product and reconcile "
+            "with components=[] before switching this target to gemini"
+        )
+    return root
 
 
 def _settings_destination(target: TargetConfig) -> Path:
@@ -526,8 +575,43 @@ def plan_codex_mcp(
     )
 
 
-def codex_mcp_unowned_keys(plan: SettingsPatchPlan) -> dict[str, tuple[str, ...]]:
-    """Return unexpected unowned keys in owned Codex server tables, by server name.
+def plan_gemini_mcp(
+    config: BridgeConfig,
+    target: TargetConfig,
+    servers: Sequence[McpServer],
+) -> SettingsPatchPlan:
+    """Plan owned gemini ``mcpServers`` leaves against ``<config_home>/mcp_config.json`` (ADR-0010)."""
+
+    if target.product is not Product.GEMINI:
+        raise McpError(f"target {target.name!r} is not a gemini target")
+    desired = tuple(leaf for server in servers for leaf in render_gemini_leaves(server, target))
+    previous = _owned_settings(read_mcp_leaf_state(config, target))
+    return plan_settings_patch(
+        Product.GEMINI,
+        gemini_mcp_config_path(target),
+        desired,
+        previous,
+        owned_tables=owned_table_rules(GEMINI_MCP_LAYOUT, (leaf.path for leaf in previous)),
+        claimed_tables=tuple((GEMINI_MCP_LAYOUT.container, server.name) for server in servers),
+    )
+
+
+def plan_leaf_mcp(
+    config: BridgeConfig,
+    target: TargetConfig,
+    servers: Sequence[McpServer],
+) -> SettingsPatchPlan:
+    """Plan owned MCP leaves for a Codex or gemini target."""
+
+    if target.product is Product.CODEX:
+        return plan_codex_mcp(config, target, servers)
+    if target.product is Product.GEMINI:
+        return plan_gemini_mcp(config, target, servers)
+    raise McpError(f"target {target.name!r} has no owned MCP leaves")
+
+
+def mcp_unowned_keys(plan: SettingsPatchPlan) -> dict[str, tuple[str, ...]]:
+    """Return unexpected unowned keys in owned server tables, by server name.
 
     These keys are not conflicts; the Bridge reports them so the owner can
     review settings the catalog does not declare.
@@ -536,7 +620,13 @@ def codex_mcp_unowned_keys(plan: SettingsPatchPlan) -> dict[str, tuple[str, ...]
     if not plan.previous:
         return {}
     document = read_settings_document(plan.product, plan.destination)
-    return codex_unowned_server_keys(document, (leaf.path for leaf in plan.previous))
+    return unowned_server_keys(leaf_mcp_layout(plan.product), document, (leaf.path for leaf in plan.previous))
+
+
+def codex_mcp_unowned_keys(plan: SettingsPatchPlan) -> dict[str, tuple[str, ...]]:
+    """Return unexpected unowned keys in owned Codex server tables, by server name."""
+
+    return mcp_unowned_keys(plan)
 
 
 def codex_mcp_removed_approvals(plan: SettingsPatchPlan) -> dict[str, int]:
@@ -684,7 +774,7 @@ def _settings_action(
     )
 
 
-def _codex_mcp_action(
+def _leaf_mcp_action(
     target: TargetConfig,
     inventory: CatalogInventory,
     plan: SettingsPatchPlan,
@@ -775,6 +865,8 @@ def _validate_skill_root_reservations(
     reservations: list[tuple[TargetConfig, Path, tuple[SkillStateEntry, ...]]] = []
     for target in targets:
         previous_skills = previous_skills_by_target[target.name]
+        if skill_root_for_target(target) is None:
+            continue
         destination = _skill_destination(target)
         for reserved_target, reserved_destination, reserved_skills in reservations:
             if not _paths_overlap_for_targets(
@@ -1469,6 +1561,168 @@ def _plan_instruction_removal(
     return base
 
 
+def _plan_gemini_hook_plugin(
+    target: TargetConfig,
+    inventory: CatalogInventory,
+    resolved: ResolvedInventory,
+    previous: HookPluginState | None,
+) -> tuple[Action | None, list[str]]:
+    """Plan the target-local agy hook plugin copy (ADR-0010 decision 3) and its review lines.
+
+    Ownership requires both hook-plugin.json state and a valid .agent-config-bridge.json
+    marker whose source_id is GEMINI_HOOK_SOURCE_ID; <config_home>/hooks.json is never read.
+    ``source`` is nominal: apply re-renders the package and verifies ``source_digest``.
+    """
+
+    destination = target.config_home / "plugins" / GEMINI_HOOK_PLUGIN_NAME
+    hooks = resolved.hooks_for_target(target) if Component.HOOKS in target.components else ()
+    base = Action(
+        operation=Operation.COPY,
+        component=Component.HOOKS,
+        target=target.name,
+        name=GEMINI_HOOK_PLUGIN_NAME,
+        source=inventory.root / "hooks",
+        destination=destination,
+        source_id=GEMINI_HOOK_SOURCE_ID,
+        disposition=Disposition.CREATE,
+        detail="install the Antigravity hook plugin",
+        link_mode=LinkMode.COPY,
+    )
+
+    def conflict(action: Action, detail: str) -> tuple[Action, list[str]]:
+        return replace(action, disposition=Disposition.CONFLICT, detail=detail), []
+
+    if not hooks:
+        if previous is None:
+            return None, []
+        removal = replace(
+            base,
+            operation=Operation.REMOVE,
+            disposition=Disposition.REMOVE,
+            detail="remove the deselected Antigravity hook plugin",
+        )
+        if not _gemini_plugins_parent_is_safe(target):
+            return conflict(removal, "plugins parent has an unsupported type")
+        if not os.path.lexists(destination):
+            return (
+                replace(
+                    removal,
+                    disposition=Disposition.NOOP,
+                    detail="previously managed hook plugin is already absent",
+                ),
+                [],
+            )
+        if _unsupported_directory(destination):
+            return conflict(removal, "hook plugin destination exists with an unsupported type")
+        marker = read_managed_marker(destination)
+        if marker is None:
+            return conflict(removal, "previously managed hook plugin lost its bridge provenance marker")
+        if marker["source_id"] != GEMINI_HOOK_SOURCE_ID:
+            return conflict(removal, "previously managed hook plugin marker belongs to another source")
+        installed = marker["installed_digest"]
+        if not managed_copy_digest_matches(destination, installed):
+            return conflict(removal, "previously managed hook plugin was modified after installation")
+        return replace(removal, source_digest=installed), []
+
+    digest, merged = _render_gemini_hook_package(hooks, inventory, resolved)
+    reviews = _gemini_hook_reviews(target, merged)
+    base = replace(base, source_digest=digest)
+    if not _gemini_plugins_parent_is_safe(target):
+        return conflict(base, "plugins parent has an unsupported type")
+    if not os.path.lexists(destination):
+        return base, reviews
+    if _unsupported_directory(destination):
+        return conflict(base, "hook plugin destination exists with an unsupported type")
+    marker = read_managed_marker(destination)
+    if marker is None:
+        return conflict(base, "hook plugin directory has no bridge provenance marker")
+    if marker["source_id"] != GEMINI_HOOK_SOURCE_ID:
+        return conflict(base, "hook plugin directory belongs to a different source")
+    if previous is None:
+        return conflict(base, "existing hook plugin directory has no matching target ownership state")
+    installed = marker["installed_digest"]
+    if not managed_copy_digest_matches(destination, installed):
+        return conflict(base, "managed copy was modified after installation")
+    if installed == digest:
+        return replace(base, disposition=Disposition.NOOP, detail="Antigravity hook plugin is already current"), reviews
+    installed_version = _installed_gemini_plugin_version(destination)
+    if installed_version is None:
+        return conflict(base, "installed hook plugin.json is missing or unreadable; cannot verify the version bump")
+    if installed_version == inventory.hook_version:
+        return conflict(base, "hook plugin content changed without a catalog/hooks/.version bump")
+    return (
+        replace(
+            base,
+            disposition=Disposition.UPDATE,
+            detail="update unchanged managed hook plugin and retain backup",
+        ),
+        reviews,
+    )
+
+
+_GEMINI_PLUGIN_JSON_MAX_BYTES = 65_536
+
+
+def _installed_gemini_plugin_version(destination: Path) -> str | None:
+    """Read the installed plugin.json version; None when it is absent, linked, oversized, or malformed."""
+
+    manifest = destination / "plugin.json"
+    try:
+        status = manifest.lstat()
+        if not stat.S_ISREG(status.st_mode) or getattr(status, "st_file_attributes", 0) & getattr(
+            stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0
+        ):
+            return None
+        with manifest.open("rb") as handle:
+            data = handle.read(_GEMINI_PLUGIN_JSON_MAX_BYTES + 1)
+        if len(data) > _GEMINI_PLUGIN_JSON_MAX_BYTES:
+            return None
+        payload = json.loads(data.decode("utf-8"))
+    except (OSError, ValueError):
+        return None
+    version = payload.get("version") if isinstance(payload, dict) else None
+    return version if isinstance(version, str) and version else None
+
+
+def _unsupported_directory(path: Path) -> bool:
+    return path.is_symlink() or not path.is_dir() or is_directory_reparse_point(path)
+
+
+def _gemini_plugins_parent_is_safe(target: TargetConfig) -> bool:
+    """Reject a symlinked, reparse-point, or non-directory config_home or plugins/ before touching it."""
+
+    for parent in (target.config_home, target.config_home / "plugins"):
+        if os.path.lexists(parent) and _unsupported_directory(parent):
+            return False
+    return True
+
+
+def _render_gemini_hook_package(
+    hooks: tuple[Artifact, ...],
+    inventory: CatalogInventory,
+    resolved: ResolvedInventory,
+) -> tuple[str, dict[str, object]]:
+    """Render the package once; return its tree digest and the merged hooks.json that digest covers."""
+
+    with tempfile.TemporaryDirectory(prefix="agentbridge-gemini-hooks-") as temporary:
+        package = Path(temporary) / "package"
+        render_gemini_hook_package(hooks, inventory.hook_version, resolved.report, package)
+        merged = json.loads((package / "hooks.json").read_text(encoding="utf-8"))
+        return tree_digest(package, ignore_bytecode_caches=True), merged
+
+
+def _gemini_hook_reviews(target: TargetConfig, merged: dict[str, object]) -> list[str]:
+    reviews: list[str] = []
+    for group, events in merged.items():
+        for event, handlers in events.items():  # type: ignore[attr-defined]
+            for handler in handlers:
+                reviews.append(
+                    f"{target.name}: hook {group}/gemini group={group!r} event={event} "
+                    f"type={handler['type']!r} command={handler['command']!r}"
+                )
+    return reviews
+
+
 def _hook_reviews(
     target: TargetConfig,
     hooks: tuple[Artifact, ...],
@@ -1714,6 +1968,9 @@ def _registration_hints(
     for target in config.targets:
         if not target.enabled or target.platform is not host_platform:
             continue
+        if target.product is Product.GEMINI:
+            read_registration_state(config, target)  # identity guard only; gemini registers nothing
+            continue
         selected_names = desired_plugin_names(target, inventory, resolved.hooks_for_target(target))
         registration = read_registration_state(config, target)
         previous_names = registration.plugins
@@ -1729,11 +1986,7 @@ def _registration_hints(
         if not selected_names and not removed_names:
             continue
 
-        executable = (
-            str(target.executable)
-            if target.executable is not None
-            else ("codex" if target.product is Product.CODEX else "claude")
-        )
+        executable = str(target.executable) if target.executable is not None else product_command(target.product)
         environment = product_home_environment(target)
         environment_unsets = product_home_environment_unsets(target)
 

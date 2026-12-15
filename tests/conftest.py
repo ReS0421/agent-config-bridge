@@ -18,6 +18,7 @@ from agent_config_bridge.models import (
     Surface,
     TargetConfig,
 )
+from agent_config_bridge.platforms import default_config_home
 
 
 def make_catalog(
@@ -117,7 +118,7 @@ def make_config(
 
     home = tmp_path / "home"
     home.mkdir(exist_ok=True)
-    config_home = home / (".codex" if product is Product.CODEX else ".claude")
+    config_home = default_config_home(product, home)
     target = TargetConfig(
         name=target_name,
         product=product,

@@ -164,7 +164,7 @@ def test_instruction_bundle_requires_a_product_overlay_with_files(tmp_path: Path
     bundle.mkdir(parents=True)
     config = make_config(tmp_path, catalog)
 
-    with pytest.raises(CatalogError, match="must contain a codex/ or claude-code/ product overlay"):
+    with pytest.raises(CatalogError, match="must contain a codex/, claude-code/, or gemini/ product overlay"):
         discover_catalog(config)
 
     (bundle / "claude-code").mkdir()

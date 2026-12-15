@@ -35,6 +35,7 @@ class Product(StrEnum):
 
     CODEX = "codex"
     CLAUDE_CODE = "claude-code"
+    GEMINI = "gemini"
 
 
 class Platform(StrEnum):

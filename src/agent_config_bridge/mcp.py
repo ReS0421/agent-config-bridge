@@ -45,10 +45,15 @@ from agent_config_bridge.settings import (
 __all__ = [
     "CLAUDE_USER_CONFIG_MAX_BYTES",
     "CODEX_ALLOWED_UNOWNED_KEYS",
+    "CODEX_MCP_LAYOUT",
     "CODEX_SERVER_KEYS",
+    "GEMINI_MCP_LAYOUT",
+    "GEMINI_SERVER_KEYS",
+    "LEAF_MCP_PRODUCTS",
     "MANIFEST_FILENAME",
     "ClaudeMcpChange",
     "ClaudeMcpPlan",
+    "LeafMcpLayout",
     "McpAdoptionEntry",
     "McpAdoptionStatus",
     "McpAccess",
@@ -67,15 +72,21 @@ __all__ = [
     "codex_unowned_server_keys",
     "discover_mcp_servers",
     "expand_server",
+    "gemini_mcp_config_path",
+    "leaf_adoption_entry",
+    "leaf_mcp_layout",
     "mcp_leaves_digest",
     "normalize_claude_spec",
+    "owned_table_rules",
     "parse_mcp_manifest",
     "read_claude_mcp_servers",
     "reconcile_claude_mcp",
     "release_hint",
     "render_claude_spec",
     "render_codex_leaves",
+    "render_gemini_leaves",
     "server_review",
+    "unowned_server_keys",
     "validate_mcp_bundle",
 ]
 
@@ -85,6 +96,8 @@ CODEX_SERVER_KEYS = ("command", "args", "env_vars", "url", "bearer_token_env_var
 CODEX_ALLOWED_UNOWNED_KEYS = ("tools",)
 """The only unowned child an owned Codex server table may carry: user tool approvals."""
 _CODEX_EMPTY_AS_ABSENT = ("args", "env_vars")
+GEMINI_SERVER_KEYS = ("command", "args", "serverUrl")
+"""Gemini (agy) ``mcpServers.<name>`` keys the Bridge may declare."""
 CLAUDE_USER_CONFIG_MAX_BYTES = 64 * 1024 * 1024
 """Largest Claude user config the Bridge reads; larger files are refused unread."""
 
@@ -127,6 +140,25 @@ _NAME_VALUE = re.compile(r"^(?P<name>[A-Za-z_][A-Za-z0-9_]*)=.+$", re.DOTALL)
 _HEADER_VALUE = re.compile(r"^(?P<name>[A-Za-z0-9_-]+)\s*:", re.DOTALL)
 _CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 _TOML_POSITION = re.compile(r"\((?:at line \d+, column \d+|at end of document)\)")
+
+
+@dataclass(frozen=True, slots=True)
+class LeafMcpLayout:
+    """Where a product keeps owned MCP server leaves and which children stay unowned."""
+
+    product: Product
+    container: str
+    server_keys: tuple[str, ...]
+    allowed_unowned: tuple[str, ...]
+    empty_as_absent: tuple[str, ...]
+
+
+CODEX_MCP_LAYOUT = LeafMcpLayout(
+    Product.CODEX, "mcp_servers", CODEX_SERVER_KEYS, CODEX_ALLOWED_UNOWNED_KEYS, _CODEX_EMPTY_AS_ABSENT
+)
+GEMINI_MCP_LAYOUT = LeafMcpLayout(Product.GEMINI, "mcpServers", GEMINI_SERVER_KEYS, ("disabled",), ("args",))
+LEAF_MCP_PRODUCTS = frozenset({Product.CODEX, Product.GEMINI})
+"""Products whose MCP servers are owned leaves in a config file."""
 
 
 class McpError(RuntimeError):
@@ -406,7 +438,8 @@ class McpAdoptionEntry:
     digest: str | None = None
 
 
-def codex_adoption_entry(
+def leaf_adoption_entry(
+    layout: LeafMcpLayout,
     target: str,
     name: str,
     leaves: Sequence[SettingLeafSpec],
@@ -415,19 +448,22 @@ def codex_adoption_entry(
     owned_paths: frozenset[tuple[str, ...]],
     foreign_paths: frozenset[tuple[str, ...]],
 ) -> McpAdoptionEntry:
-    """Decide whether an existing Codex ``mcp_servers.<name>`` table may be adopted.
+    """Decide whether an existing ``<container>.<name>`` table may be adopted.
 
-    Every declared leaf must exist with an equal value. The only other key the
-    table may hold is ``tools`` (user approval state), which stays unowned; an
-    empty ``args`` or ``env_vars`` array counts as absent. Any other key, such
+    Every declared leaf must exist with an equal value. The only other keys the
+    table may hold are the layout's unowned product state (Codex ``tools``, gemini
+    ``disabled``), which stay unowned; an empty array named in the layout's
+    ``empty_as_absent`` (Codex ``args`` and ``env_vars``, gemini ``args``)
+    counts as absent. Any other key, such
     as ``env``, ``cwd``, ``enabled``, a timeout, or headers, is a mismatch.
     Details name keys only, never values.
 
     Args:
+        layout: Product MCP layout.
         target: Target name for reporting.
         name: Server name.
         leaves: Rendered desired leaves for this server and target.
-        document: The current, validated Codex ``config.toml`` document.
+        document: The current, validated product config document.
         owned_paths: Leaf paths already owned as MCP leaves for this target.
         foreign_paths: Leaf paths owned by another component (Settings).
     """
@@ -436,23 +472,25 @@ def codex_adoption_entry(
     if paths & owned_paths:
         status = McpAdoptionStatus.OWNED if paths <= owned_paths else McpAdoptionStatus.MISMATCH
         detail = "already bridge-owned" if paths <= owned_paths else "partially bridge-owned; inspect manually"
-        return McpAdoptionEntry(target, Product.CODEX, name, status, detail)
+        return McpAdoptionEntry(target, layout.product, name, status, detail)
     if paths & foreign_paths:
         return McpAdoptionEntry(
-            target, Product.CODEX, name, McpAdoptionStatus.MISMATCH, "declared leaves are owned by a Settings bundle"
+            target, layout.product, name, McpAdoptionStatus.MISMATCH, "declared leaves are owned by a Settings bundle"
         )
-    servers = document.get("mcp_servers")
+    servers = document.get(layout.container)
     table = servers.get(name) if isinstance(servers, Mapping) else None
     if servers is not None and not isinstance(servers, Mapping):
-        return McpAdoptionEntry(target, Product.CODEX, name, McpAdoptionStatus.MISMATCH, "mcp_servers is not a table")
+        return McpAdoptionEntry(
+            target, layout.product, name, McpAdoptionStatus.MISMATCH, f"{layout.container} is not a table"
+        )
     if table is None:
-        return McpAdoptionEntry(target, Product.CODEX, name, McpAdoptionStatus.ABSENT, "not present; apply creates it")
+        return McpAdoptionEntry(target, layout.product, name, McpAdoptionStatus.ABSENT, "not present; apply creates it")
     if not isinstance(table, Mapping):
         return McpAdoptionEntry(
-            target, Product.CODEX, name, McpAdoptionStatus.MISMATCH, f"mcp_servers.{name} is not a table"
+            target, layout.product, name, McpAdoptionStatus.MISMATCH, f"{layout.container}.{name} is not a table"
         )
     declared = {leaf.path[-1] for leaf in leaves}
-    present = {key for key in table if not (key in _CODEX_EMPTY_AS_ABSENT and table[key] == [])}
+    present = {key for key in table if not (key in layout.empty_as_absent and table[key] == [])}
     missing = sorted(leaf.path[-1] for leaf in leaves if leaf.path[-1] not in present)
     differing = sorted(
         leaf.path[-1]
@@ -463,19 +501,17 @@ def codex_adoption_entry(
             or setting_value_digest(cast(SettingValue, table[leaf.path[-1]])) != leaf.digest
         )
     )
-    undeclared = sorted(
-        safe_key(key) for key in present if key not in declared and key not in CODEX_ALLOWED_UNOWNED_KEYS
-    )
+    undeclared = sorted(safe_key(key) for key in present if key not in declared and key not in layout.allowed_unowned)
     problems = [
         f"{label}: {', '.join(keys)}"
         for label, keys in (("differs", differing), ("missing", missing), ("undeclared", undeclared))
         if keys
     ]
     if problems:
-        return McpAdoptionEntry(target, Product.CODEX, name, McpAdoptionStatus.MISMATCH, "; ".join(problems))
+        return McpAdoptionEntry(target, layout.product, name, McpAdoptionStatus.MISMATCH, "; ".join(problems))
     return McpAdoptionEntry(
         target,
-        Product.CODEX,
+        layout.product,
         name,
         McpAdoptionStatus.ADOPTABLE,
         "every declared leaf matches",
@@ -484,41 +520,42 @@ def codex_adoption_entry(
     )
 
 
-def codex_owned_table_rules(owned_paths: Iterable[tuple[str, ...]]) -> tuple[OwnedTableRule, ...]:
+def owned_table_rules(layout: LeafMcpLayout, owned_paths: Iterable[tuple[str, ...]]) -> tuple[OwnedTableRule, ...]:
     """Return the table rules that remove an owned server table as a unit.
 
-    Codex refuses a server table without a transport, so once the last owned
-    leaves of a server are removed, its ``tools`` approvals and empty
-    ``args``/``env_vars`` arrays are removed with it; any other remaining key
+    The product refuses a server table without a transport, so once the last owned
+    leaves of a server are removed, its unowned product state and empty
+    arrays are removed with it; any other remaining key
     is a conflict (ADR-0009).
     """
 
-    names = sorted({path[1] for path in owned_paths if len(path) == 3 and path[0] == "mcp_servers"})
+    names = sorted({path[1] for path in owned_paths if len(path) == 3 and path[0] == layout.container})
     return tuple(
         OwnedTableRule(
-            path=("mcp_servers", name),
-            removable_children=CODEX_ALLOWED_UNOWNED_KEYS,
-            removable_when_empty=_CODEX_EMPTY_AS_ABSENT,
+            path=(layout.container, name),
+            removable_children=layout.allowed_unowned,
+            removable_when_empty=layout.empty_as_absent,
         )
         for name in names
     )
 
 
-def codex_unowned_server_keys(
+def unowned_server_keys(
+    layout: LeafMcpLayout,
     document: Mapping[str, Any],
     owned_paths: Iterable[tuple[str, ...]],
 ) -> dict[str, tuple[str, ...]]:
-    """List unexpected unowned keys in owned Codex server tables, by server name.
+    """List unexpected unowned keys in owned server tables, by server name.
 
-    ``tools`` and empty ``args``/``env_vars`` arrays are expected. Only key
+    The layout's unowned product state and empty arrays are expected. Only key
     names are returned, never values.
     """
 
     owned_by_server: dict[str, set[str]] = {}
     for path in owned_paths:
-        if len(path) == 3 and path[0] == "mcp_servers":
+        if len(path) == 3 and path[0] == layout.container:
             owned_by_server.setdefault(path[1], set()).add(path[2])
-    servers = document.get("mcp_servers")
+    servers = document.get(layout.container)
     if not isinstance(servers, Mapping):
         return {}
     result: dict[str, tuple[str, ...]] = {}
@@ -531,13 +568,44 @@ def codex_unowned_server_keys(
                 key
                 for key in table
                 if key not in owned_keys
-                and key not in CODEX_ALLOWED_UNOWNED_KEYS
-                and not (key in _CODEX_EMPTY_AS_ABSENT and table[key] == [])
+                and key not in layout.allowed_unowned
+                and not (key in layout.empty_as_absent and table[key] == [])
             )
         )
         if extra:
             result[name] = extra
     return result
+
+
+def codex_adoption_entry(
+    target: str,
+    name: str,
+    leaves: Sequence[SettingLeafSpec],
+    document: Mapping[str, Any],
+    *,
+    owned_paths: frozenset[tuple[str, ...]],
+    foreign_paths: frozenset[tuple[str, ...]],
+) -> McpAdoptionEntry:
+    """Decide whether an existing Codex ``mcp_servers.<name>`` table may be adopted."""
+
+    return leaf_adoption_entry(
+        CODEX_MCP_LAYOUT, target, name, leaves, document, owned_paths=owned_paths, foreign_paths=foreign_paths
+    )
+
+
+def codex_owned_table_rules(owned_paths: Iterable[tuple[str, ...]]) -> tuple[OwnedTableRule, ...]:
+    """Return the table rules that remove an owned Codex server table as a unit (ADR-0009)."""
+
+    return owned_table_rules(CODEX_MCP_LAYOUT, owned_paths)
+
+
+def codex_unowned_server_keys(
+    document: Mapping[str, Any],
+    owned_paths: Iterable[tuple[str, ...]],
+) -> dict[str, tuple[str, ...]]:
+    """List unexpected unowned keys in owned Codex server tables, by server name."""
+
+    return unowned_server_keys(CODEX_MCP_LAYOUT, document, owned_paths)
 
 
 def claude_adoption_entry(
@@ -783,6 +851,59 @@ def render_codex_leaves(server: McpServer, target: TargetConfig) -> tuple[Settin
         )
         for key, value in values
     )
+
+
+def render_gemini_leaves(server: McpServer, target: TargetConfig) -> tuple[SettingLeafSpec, ...]:
+    """Render the owned gemini ``mcpServers.<name>`` leaves for one target.
+
+    Servers that declare environment variables or a bearer token are refused:
+    ``${NAME}`` expansion in ``mcp_config.json`` is unverified (ADR-0010). The
+    product-written ``disabled`` key is never rendered.
+    """
+
+    if server.env_vars or server.bearer_token_env_var:
+        raise McpError(
+            f"MCP server {server.name!r} declares env_vars or bearer_token_env_var; gemini target "
+            f"{target.name!r} cannot receive it until ${{NAME}} expansion in mcp_config.json is verified (ADR-0010)"
+        )
+    expanded = expand_server(server, target)
+    values: list[tuple[str, SettingValue]] = []
+    if expanded.transport is McpTransport.STDIO:
+        assert expanded.command is not None
+        values.append(("command", expanded.command))
+        if expanded.args:
+            values.append(("args", list(expanded.args)))
+    else:
+        assert expanded.url is not None
+        values.append(("serverUrl", expanded.url))
+    source_id = f"mcp/{server.name}"
+    return tuple(
+        SettingLeafSpec(
+            source_id=source_id,
+            path=("mcpServers", server.name, key),
+            value=value,
+            digest=setting_value_digest(value),
+        )
+        for key, value in values
+    )
+
+
+def leaf_mcp_layout(product: Product) -> LeafMcpLayout:
+    """Return the owned-leaf MCP layout of ``product``."""
+
+    if product is Product.CODEX:
+        return CODEX_MCP_LAYOUT
+    if product is Product.GEMINI:
+        return GEMINI_MCP_LAYOUT
+    raise McpError(f"{product.value} has no owned MCP leaf layout")
+
+
+def gemini_mcp_config_path(target: TargetConfig) -> Path:
+    """Return the gemini ``mcp_config.json`` that holds owned MCP servers."""
+
+    if target.product is not Product.GEMINI:
+        raise McpError(f"target {target.name!r} is not a gemini target")
+    return target.config_home / "mcp_config.json"
 
 
 def render_claude_spec(server: McpServer, target: TargetConfig) -> dict[str, Any]:

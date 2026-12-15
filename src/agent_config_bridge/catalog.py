@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from agent_config_bridge.gemini_hooks import GeminiHookError, validate_gemini_hook_document
 from agent_config_bridge.instruction_profiles import (
     InstructionProfileError,
     check_instruction_profile_bundle,
@@ -40,16 +41,21 @@ _SEMVER = re.compile(
 _HOOK_PLUGIN_NAME = "agent-config-bridge-hooks"
 _MANAGED_MARKER = ".agent-config-bridge.json"
 _INSTRUCTION_ROOT_MARKER = "AGENTBRIDGE-MANAGED.json"
+# agy demotes a GEMINI.md above this size to an on-demand pointer (ADR-0010 verification item 3).
+_GEMINI_MD_MAX_BYTES = 24_000
+
 # ADR-5 decision 2: instructions deploy to overlay-relative paths under a
 # product config_home, gated by this per-product destination allowlist so the
 # component cannot become an arbitrary config-home file writer.
 _INSTRUCTION_ALLOWED_ROOT_FILES = {
     "claude-code": frozenset({"CLAUDE.md"}),
     "codex": frozenset({"AGENTS.md"}),
+    "gemini": frozenset({"GEMINI.md"}),
 }
 _INSTRUCTION_ALLOWED_DIRS = {
     "claude-code": frozenset({"rules", "agents", "commands", "model-instructions"}),
     "codex": frozenset({"agents", "model-instructions"}),
+    "gemini": frozenset(),
 }
 _INSTRUCTION_DIRECT_MARKDOWN_DIRS = frozenset({"model-instructions"})
 _INSTRUCTION_PROJECTIONS_FILENAME = "projections.toml"
@@ -289,9 +295,24 @@ def _validate_hook(path: Path) -> None:
         path / "codex" / "hooks.json",
         path / "claude-code" / "hooks.json",
     )
+    gemini_document = path / "gemini" / "hooks.json"
     existing = tuple(candidate for candidate in candidates if candidate.is_file())
-    if not existing:
-        raise CatalogError(f"hook must contain common/hooks.json or a product override: {path}")
+    if not existing and not os.path.lexists(gemini_document):
+        raise CatalogError(
+            f"hook must contain common/hooks.json or a product override (codex/, claude-code/, gemini/): {path}"
+        )
+    if os.path.lexists(gemini_document):
+        if gemini_document.is_symlink():
+            raise CatalogError(f"gemini/hooks.json must be a regular file, not a symlink: {gemini_document}")
+        if not gemini_document.is_file():
+            raise CatalogError(f"gemini/hooks.json must be a regular file: {gemini_document}")
+        gemini_scripts = path / "gemini" / "scripts"
+        if os.path.lexists(gemini_scripts) and (gemini_scripts.is_symlink() or not gemini_scripts.is_dir()):
+            raise CatalogError(f"hook {path.name!r} gemini/scripts must be a real directory: {gemini_scripts}")
+        try:
+            validate_gemini_hook_document(_load_json(gemini_document), gemini_document, artifact_name=path.name)
+        except GeminiHookError as exc:
+            raise CatalogError(str(exc)) from exc
     for candidate in existing:
         payload = _load_json(candidate)
         if not isinstance(payload, dict) or not isinstance(payload.get("hooks"), dict):
@@ -431,7 +452,9 @@ def _validate_instructions(path: Path) -> None:
         )
     overlays = tuple(path / product for product in sorted(allowed_roots) if (path / product).is_dir())
     if not overlays:
-        raise CatalogError(f"instruction bundle must contain a codex/ or claude-code/ product overlay: {path}")
+        raise CatalogError(
+            f"instruction bundle must contain a codex/, claude-code/, or gemini/ product overlay: {path}"
+        )
 
     try:
         projections = check_instruction_profile_bundle(path)
@@ -452,6 +475,8 @@ def _validate_instructions(path: Path) -> None:
                 declared_codex_profiles=declared_codex_profiles,
             )
             _validate_instruction_content(file)
+            if overlay.name == "gemini" and relative.as_posix() == "GEMINI.md":
+                _validate_gemini_md_size(path.name, file)
 
 
 def _validate_instruction_destination(
@@ -507,6 +532,16 @@ def _validate_instruction_content(file: Path) -> None:
         raise CatalogError(f"instruction file must be valid UTF-8: {file}: {exc}") from exc
     if not text.strip():
         raise CatalogError(f"instruction file must not be empty: {file}")
+
+
+def _validate_gemini_md_size(bundle: str, file: Path) -> None:
+    size = file.stat().st_size
+    if size > _GEMINI_MD_MAX_BYTES:
+        raise CatalogError(
+            f"instruction bundle {bundle!r} gemini/GEMINI.md is {size:,} bytes, over the "
+            f"{_GEMINI_MD_MAX_BYTES:,} bytes limit; agy demotes larger files to an on-demand pointer "
+            f"and would silently drop always-on policy: {file}"
+        )
 
 
 def _validate_instruction_collisions(instructions: tuple[Artifact, ...]) -> None:
