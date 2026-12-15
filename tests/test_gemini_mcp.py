@@ -37,6 +37,7 @@ from agent_config_bridge.mcp_ownership import (
 )
 from agent_config_bridge.models import BridgeConfig, Component, Product
 from agent_config_bridge.planner import Disposition, Operation, SyncPlan, build_plan, plan_gemini_mcp
+from agent_config_bridge.platforms import current_platform
 from agent_config_bridge.settings import SettingIssue, SettingLeafSpec, setting_value_digest
 from agent_config_bridge.state import (
     BridgeStateError,
@@ -192,7 +193,7 @@ components = {json.dumps(list(components))}
 [[targets]]
 name = "local"
 product = "gemini"
-platform = "linux"
+platform = {json.dumps(current_platform().value)}
 user_home = {json.dumps(home.as_posix())}
 surfaces = ["cli"]
 enabled = true

@@ -15,6 +15,7 @@ from agent_config_bridge.catalog import discover_catalog
 from agent_config_bridge.doctor import CheckLevel, DoctorCheck, run_doctor
 from agent_config_bridge.models import BridgeConfig, Component, Product
 from agent_config_bridge.planner import build_plan
+from agent_config_bridge.platforms import current_platform
 from tests.conftest import make_catalog, make_config
 from tests.test_gemini_mcp import (
     GITHUB,
@@ -116,9 +117,23 @@ def _host_config(
     skills: tuple[str, ...] = ("hello", "extra"),
 ) -> BridgeConfig:
     catalog = make_catalog(tmp_path / "catalog", skills=skills)
-    base = make_config(tmp_path, catalog, product=Product.GEMINI, components=gemini_components, target_name="agy")
+    base = make_config(
+        tmp_path,
+        catalog,
+        product=Product.GEMINI,
+        platform=current_platform(),
+        components=gemini_components,
+        target_name="agy",
+    )
     gemini = base.targets[0]
-    codex_base = make_config(tmp_path, catalog, product=Product.CODEX, components=codex_components, target_name="cdx")
+    codex_base = make_config(
+        tmp_path,
+        catalog,
+        product=Product.CODEX,
+        platform=current_platform(),
+        components=codex_components,
+        target_name="cdx",
+    )
     codex = codex_base.targets[0]
     return replace(base, components=codex_components | gemini_components, targets=(codex, gemini))
 
