@@ -346,7 +346,7 @@ def test_marketplace_probe_decodes_utf8_stdout_independently_of_stderr(
     monkeypatch.setattr(marketplace_registry.subprocess, "run", run)
 
     assert marketplace_registry.run_utf8_json_command(("codex", "list"), {}) == {"marketplaces": []}
-    assert calls == [{"check": False, "capture_output": True, "env": {}, "timeout": 5}]
+    assert calls == [{"check": False, "capture_output": True, "env": {}, "timeout": 30}]
 
 
 @pytest.mark.parametrize(
@@ -826,7 +826,7 @@ def test_register_confirmed_passes_scoped_home_to_product_commands(
     assert install_call.args[0] == ("codex", "plugin", "add", "shared@agent-config-bridge")
     assert preflight_call.kwargs["check"] is False
     assert preflight_call.kwargs["capture_output"] is True
-    assert preflight_call.kwargs["timeout"] == 5
+    assert preflight_call.kwargs["timeout"] == 30
     assert "text" not in preflight_call.kwargs
     for invocation in (marketplace_call, install_call):
         assert invocation.kwargs["check"] is True
