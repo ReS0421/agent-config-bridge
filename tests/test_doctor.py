@@ -692,6 +692,44 @@ def test_doctor_marketplace_preflight_reports_timeout_as_error(
     assert "timed out" in preflight.message
 
 
+def test_doctor_marketplace_preflight_allows_slow_vendor_listing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A listing slower than 5 s, like Claude Code 2.1.351 on WSL, stays within the probe bound."""
+
+    catalog = make_catalog(tmp_path / "catalog", skills=(), plugins=("shared",))
+    config = make_config(
+        tmp_path,
+        catalog,
+        platform=current_platform(),
+        components=frozenset({Component.PLUGINS}),
+    )
+    inventory = discover_catalog(config)
+    executable = Path(sys.executable).resolve()
+    monkeypatch.setattr(doctor.shutil, "which", lambda _name: str(executable))
+    measured_listing_seconds = 5.6
+    probe_timeouts: list[object] = []
+
+    def run(argv: tuple[str, ...], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        if argv[-1] == "--version":
+            return subprocess.CompletedProcess(argv, 0, stdout=b"codex-cli 0.144.6\n", stderr=b"")
+        timeout = kwargs["timeout"]
+        probe_timeouts.append(timeout)
+        assert isinstance(timeout, (int, float))
+        if timeout <= measured_listing_seconds:
+            raise subprocess.TimeoutExpired(argv, timeout)
+        return subprocess.CompletedProcess(argv, 0, stdout=b'{"marketplaces": []}', stderr=b"")
+
+    monkeypatch.setattr(doctor.subprocess, "run", run)
+
+    checks = run_doctor(config, inventory, build_plan(config, inventory))
+
+    preflight = next(check for check in checks if check.code == "plugins.marketplace-preflight")
+    assert preflight.level is CheckLevel.OK
+    assert probe_timeouts == [30]
+
+
 def test_doctor_marketplace_preflight_skips_opposite_platform(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

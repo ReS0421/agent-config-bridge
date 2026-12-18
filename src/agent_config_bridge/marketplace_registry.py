@@ -21,7 +21,11 @@ __all__ = [
 ]
 
 _BRIDGE_MARKETPLACE = "agent-config-bridge"
-_PROBE_TIMEOUT_SECONDS = 5
+# Claude Code 2.1.351 on WSL takes about 5.6 s for `plugin marketplace list
+# --json` on every run, so the former 5 s bound failed doctor's preflight and
+# apply's registration check. 30 s keeps more than 5x headroom over that
+# measurement while still bounding a hung vendor CLI.
+_PROBE_TIMEOUT_SECONDS = 30
 
 
 class MarketplaceRegistryError(RuntimeError):

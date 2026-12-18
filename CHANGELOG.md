@@ -32,6 +32,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   any configured path or planned destination falls outside its temporary root.
   The helper is a contributor tool; Bridge runtime behavior does not change.
 
+### Fixed
+
+- The read-only vendor marketplace and plugin list probes now time out after
+  30 seconds instead of 5. Claude Code 2.1.351 on WSL takes about 5.6 seconds
+  for `claude plugin marketplace list --json`, so `doctor` failed
+  `plugins.marketplace-preflight` with "vendor JSON command timed out", and
+  `apply`'s registration ownership check failed the same way.
+
 ## [0.3.9] - 2026-12-08
 
 ### Added
