@@ -29,6 +29,8 @@ _MATCHER_GROUP_KEYS = frozenset({"matcher", "hooks"})
 
 # agy sets PLUGIN_ROOT and PLUGIN_DATA for plugin hooks; other products' plugin-root variables are never set.
 _FOREIGN_PLUGIN_ROOT = re.compile(r"[A-Za-z0-9_]PLUGIN_ROOT")
+# cmd.exe variable names are case-insensitive, so commandWindows is checked without case.
+_FOREIGN_PLUGIN_ROOT_ANY_CASE = re.compile(r"[A-Za-z0-9_]PLUGIN_ROOT", re.IGNORECASE)
 # cmd.exe leaves $NAME literal and /bin/sh leaves %NAME% literal, so a cross-shell reference never expands.
 _POSIX_REFERENCE = re.compile(r"\$\{?(?:PLUGIN_ROOT|PLUGIN_DATA)\b")
 _CMD_REFERENCE = re.compile(r"%(?:PLUGIN_ROOT|PLUGIN_DATA)%", re.IGNORECASE)
@@ -159,7 +161,7 @@ def _validate_handler(handler: object, where: str, path: Path) -> None:
         command_windows = handler["commandWindows"]
         if not isinstance(command_windows, str) or not command_windows:
             raise GeminiHookError(f"{where} commandWindows must be a non-empty string: {path}")
-        _validate_command_text(command_windows, where, "commandWindows", path)
+        _validate_command_text(command_windows, where, "commandWindows", path, ignore_case=True)
         if _POSIX_REFERENCE.search(command_windows):
             raise GeminiHookError(
                 f"{where} commandWindows uses a $VARIABLE reference; cmd.exe runs it on Windows, "
@@ -176,10 +178,10 @@ def _validate_handler(handler: object, where: str, path: Path) -> None:
             raise GeminiHookError(f"{where} timeout must be a positive number: {path}")
 
 
-def _validate_command_text(command: str, where: str, field: str, path: Path) -> None:
+def _validate_command_text(command: str, where: str, field: str, path: Path, *, ignore_case: bool = False) -> None:
     if any(ord(char) < 0x20 or ord(char) == 0x7F or char in "\u2028\u2029" for char in command):
         raise GeminiHookError(f"{where} {field} contains a control character: {path}")
-    if _FOREIGN_PLUGIN_ROOT.search(command):
+    if (_FOREIGN_PLUGIN_ROOT_ANY_CASE if ignore_case else _FOREIGN_PLUGIN_ROOT).search(command):
         raise GeminiHookError(
             f"{where} {field} references another product's plugin-root variable; agy sets PLUGIN_ROOT: {path}"
         )

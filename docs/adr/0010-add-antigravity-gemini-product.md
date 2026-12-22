@@ -302,9 +302,9 @@ agy version for each.
    and the hooks in them fire. Verified (agy 1.6.1, WSL and Windows).
 2. `~/.agents/skills/` is read, and `~/.gemini/skills/` is not. Wrong:
    both are read (agy 1.6.1); `doctor` warns `gemini.skills-dir`.
-3. `~/.gemini/config/GEMINI.md` is always loaded (verified, agy 1.6.1). The
-   demotion threshold was measured: files above 24,000 bytes become an
-   on-demand pointer. Not yet measured.
+3. `~/.gemini/config/GEMINI.md` is always loaded (verified, agy 1.6.1).
+   Whether files above 24,000 bytes become an on-demand pointer is not yet
+   measured.
 4. `serverUrl` works with the loopback SAMC endpoint. Verified (agy 1.6.1,
    WSL; Windows through WSL localhost forwarding).
 5. `~/.gemini/config/mcp_config.json` is read by the CLI, not only by the IDE.

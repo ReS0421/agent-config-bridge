@@ -1410,3 +1410,63 @@ def test_plan_renders_windows_gemini_hooks_with_command_windows(tmp_path: Path) 
         resolved.hooks_for_target(target), inventory.hook_version, resolved.report, platform=Platform.WINDOWS
     )
     assert any("%PLUGIN_ROOT%" in review for review in plan.reviews)
+
+
+def test_command_windows_rejects_foreign_plugin_root_in_any_case(tmp_path: Path) -> None:
+    catalog = make_catalog(tmp_path / "catalog", skills=())
+    handler = _handler(commandWindows='"%claude_plugin_root%\\run.cmd"')
+    _gemini_hook(catalog, "alpha", {"alpha": {"SessionStart": [handler]}})
+
+    with pytest.raises(CatalogError, match="commandWindows references another product's plugin-root variable"):
+        discover_catalog(_config(tmp_path, catalog))
+
+
+def test_command_keeps_case_sensitive_foreign_plugin_root_check(tmp_path: Path) -> None:
+    catalog = make_catalog(tmp_path / "catalog", skills=())
+    # /bin/sh variable names are case-sensitive; a lowercase name is not another product's variable.
+    _gemini_hook(catalog, "alpha", {"alpha": {"SessionStart": [_handler(command="sh run.sh my_plugin_root")]}})
+
+    assert [hook.name for hook in discover_catalog(_config(tmp_path, catalog)).hooks] == ["alpha"]
+
+
+def _windows_plan_config(tmp_path: Path, document: dict[str, object]):
+    catalog = make_catalog(tmp_path / "catalog", skills=())
+    _gemini_hook(catalog, "alpha", document)
+    base = make_config(
+        tmp_path,
+        catalog,
+        product=Product.GEMINI,
+        mode=LinkMode.COPY,
+        components=frozenset({Component.HOOKS}),
+    )
+    config = replace(base, targets=(replace(base.targets[0], platform=Platform.WINDOWS),))
+    return config, discover_catalog(config)
+
+
+def test_build_plan_fails_for_windows_target_without_command_windows(tmp_path: Path) -> None:
+    document = {"alpha": {"PreToolUse": [_tool_group(hooks=[_handler(command="topsecret-run.sh")])]}}
+    config, inventory = _windows_plan_config(tmp_path, document)
+
+    with pytest.raises(RenderError, match="has no commandWindows for a windows gemini target") as raised:
+        build_plan(config, inventory)
+
+    assert "topsecret" not in str(raised.value)
+    linux = replace(config, targets=(replace(config.targets[0], platform=Platform.LINUX),))
+    assert _hook_actions(build_plan(linux, discover_catalog(linux)))
+
+
+def test_windows_target_apply_installs_the_planned_windows_digest(tmp_path: Path) -> None:
+    config, inventory = _windows_plan_config(tmp_path, _valid("alpha"))
+
+    plan, _ = _apply(config, inventory)
+
+    (action,) = _hook_actions(plan)
+    destination = _plugin_destination(config)
+    marker = read_managed_marker(destination)
+    assert marker is not None
+    assert marker["installed_digest"] == action.source_digest
+    assert tree_digest(destination, ignore_bytecode_caches=True) == action.source_digest
+    installed = json.loads((destination / "hooks.json").read_text(encoding="utf-8"))
+    assert installed == {"alpha": _rendered("alpha", windows=True)}
+    (replan,) = _hook_actions(build_plan(config, inventory))
+    assert replan.disposition is Disposition.NOOP
