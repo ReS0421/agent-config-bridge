@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.11] - 2026-12-22
+
 ### Changed
 
 - gemini hooks are rendered per target OS (ADR-0010, verified with agy 1.6.1):
