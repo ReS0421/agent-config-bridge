@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_config_bridge.catalog import CatalogInventory
+from agent_config_bridge.gemini_hooks import GEMINI_HOOK_PLUGIN_NAME
 from agent_config_bridge.governance import (
     GovernanceError,
     GovernanceMode,
@@ -843,17 +844,7 @@ def _skill_discovery_root_redirect_check(target: TargetConfig) -> DoctorCheck | 
 
 def _hook_feature_checks(target: str, product: Product, config_home: Path) -> tuple[DoctorCheck, ...]:
     if product is Product.GEMINI:
-        return (
-            DoctorCheck(
-                CheckLevel.INFO,
-                "hooks.enabled",
-                (
-                    f"agy loads plugins from {config_home / 'plugins'} without registration; "
-                    "whether agy has the plugin enabled is not verified"
-                ),
-                target,
-            ),
-        )
+        return (_gemini_plugin_enablement_check(target, config_home),)
     if product is Product.CODEX:
         config_path = config_home / "config.toml"
         try:
@@ -906,6 +897,7 @@ def _hook_feature_checks(target: str, product: Product, config_home: Path) -> tu
 
 
 _GEMINI_HOOKS_JSON_MAX_BYTES = 1024 * 1024
+_GEMINI_CONFIG_JSON_MAX_BYTES = 1024 * 1024
 _GEMINI_AGENTS_MD_SCAN_BYTES = 64 * 1024
 
 
@@ -964,7 +956,8 @@ def _read_regular_capped(path: Path, cap: int, *, nofollow: bool) -> tuple[_Prob
 
 
 def _gemini_host_checks(target: TargetConfig) -> list[DoctorCheck]:
-    """Read-only agy checks: AGENTS.md next to the owned GEMINI.md, and Orca's hooks.json group presence.
+    """Read-only agy checks: AGENTS.md next to the owned GEMINI.md, a non-empty ~/.gemini/skills,
+    and Orca's hooks.json group presence.
 
     AGENTS.md follows symlinks (agy does) but only regular files are read; hooks.json is opened
     without following symlinks and checked on the descriptor; only key presence is reported.
@@ -985,6 +978,9 @@ def _gemini_host_checks(target: TargetConfig) -> list[DoctorCheck]:
             agents_message = f"{agents} is larger than 64 KiB of whitespace; agy may load it as always-on policy"
     if agents_message is not None:
         checks.append(DoctorCheck(CheckLevel.WARNING, "gemini.agents-md", agents_message, target.name))
+    skills_dir = _gemini_skills_dir_check(target)
+    if skills_dir is not None:
+        checks.append(skills_dir)
 
     suffix = "; the Bridge never edits hooks.json"
     hooks = target.config_home / "hooks.json"
@@ -1018,6 +1014,114 @@ def _gemini_host_checks(target: TargetConfig) -> list[DoctorCheck]:
                     message = f"orca-status group is present{suffix}"
     checks.append(DoctorCheck(CheckLevel.INFO, "hooks.orca-status", message, target.name))
     return checks
+
+
+def _gemini_plugin_enablement_check(target: str, config_home: Path) -> DoctorCheck:
+    """Report agy's own enablement switch for the Bridge hook plugin (config.json, never edited).
+
+    agy seeds ``plugins.<name>.enabled = true`` the first time it discovers a plugin directory.
+    """
+
+    config_path = config_home / "config.json"
+    unknown = f"agy loads plugins from {config_home / 'plugins'} without registration; "
+    try:
+        linked = not stat.S_ISREG(os.lstat(config_path).st_mode)
+    except OSError:
+        linked = False
+    # O_NOFOLLOW does not exist on Windows; the lstat check keeps a linked config.json unread there too.
+    status, raw = (
+        (_ProbeStatus.NOT_REGULAR, b"")
+        if linked
+        else _read_regular_capped(config_path, _GEMINI_CONFIG_JSON_MAX_BYTES, nofollow=True)
+    )
+    if status is _ProbeStatus.ABSENT:
+        return DoctorCheck(
+            CheckLevel.INFO,
+            "hooks.enabled",
+            unknown + f"{config_path} is absent; agy enables a new plugin on first discovery",
+            target,
+        )
+    if status is not _ProbeStatus.OK or len(raw) > _GEMINI_CONFIG_JSON_MAX_BYTES:
+        return DoctorCheck(
+            CheckLevel.INFO,
+            "hooks.enabled",
+            unknown + f"{config_path} could not be inspected; plugin enablement is not verified",
+            target,
+        )
+    try:
+        payload = json.loads(raw)
+    except (ValueError, RecursionError, MemoryError):
+        payload = None
+    if not isinstance(payload, dict):
+        return DoctorCheck(
+            CheckLevel.INFO,
+            "hooks.enabled",
+            unknown + f"{config_path} could not be parsed; plugin enablement is not verified",
+            target,
+        )
+    enabled = _nested(payload, "plugins", GEMINI_HOOK_PLUGIN_NAME, "enabled")
+    if enabled is False:
+        return DoctorCheck(
+            CheckLevel.WARNING,
+            "hooks.disabled",
+            (
+                f"agy has the {GEMINI_HOOK_PLUGIN_NAME} plugin disabled in {config_path}; Bridge hooks do not run. "
+                "Re-enable it in agy; the Bridge never edits config.json"
+            ),
+            target,
+        )
+    if enabled is True:
+        return DoctorCheck(
+            CheckLevel.OK, "hooks.enabled", f"agy has the {GEMINI_HOOK_PLUGIN_NAME} plugin enabled", target
+        )
+    return DoctorCheck(
+        CheckLevel.INFO,
+        "hooks.enabled",
+        unknown + f"{config_path} has no enablement entry yet; agy enables a new plugin on first discovery",
+        target,
+    )
+
+
+def _gemini_skills_dir_check(target: TargetConfig) -> DoctorCheck | None:
+    """Warn when ~/.gemini/skills has entries: agy reads it next to ~/.agents/skills (never owned)."""
+
+    root = target.user_home / ".gemini" / "skills"
+    try:
+        mode = os.lstat(root).st_mode
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return DoctorCheck(
+            CheckLevel.WARNING,
+            "gemini.skills-dir",
+            f"{root} could not be inspected; agy loads skills from it next to .agents/skills",
+            target.name,
+        )
+    if not stat.S_ISDIR(mode) and not stat.S_ISLNK(mode):
+        return None
+    try:
+        with os.scandir(root) as entries:
+            has_entry = any(True for _ in entries)
+    except NotADirectoryError:
+        return None
+    except OSError:
+        return DoctorCheck(
+            CheckLevel.WARNING,
+            "gemini.skills-dir",
+            f"{root} could not be inspected; agy loads skills from it next to .agents/skills",
+            target.name,
+        )
+    if not has_entry:
+        return None
+    return DoctorCheck(
+        CheckLevel.WARNING,
+        "gemini.skills-dir",
+        (
+            f"{root} is not empty; agy loads skills from it as well as from .agents/skills, so a skill in both "
+            "loads twice. The Bridge does not own this folder; move or remove its skills by hand"
+        ),
+        target.name,
+    )
 
 
 def _gemini_skill_projection_checks(config: BridgeConfig, inventory: CatalogInventory) -> list[DoctorCheck]:

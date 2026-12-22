@@ -24,10 +24,11 @@ from agent_config_bridge.filesystem import tree_digest
 from agent_config_bridge.gemini_hooks import (
     GEMINI_HOOK_PLUGIN_NAME,
     GeminiHookError,
+    render_gemini_hook_group,
     validate_gemini_hook_document,
 )
 from agent_config_bridge.governance import GovernanceReport, ResolvedInventory, resolve_inventory
-from agent_config_bridge.models import BridgeConfig, Component, Product
+from agent_config_bridge.models import BridgeConfig, Component, Platform, Product
 from agent_config_bridge.path_safety import is_directory_reparse_point, target_path_comparison_key
 
 __all__ = [
@@ -886,11 +887,14 @@ def render_gemini_hook_package(
     hook_version: str | None,
     governance_report: GovernanceReport,
     destination: Path,
+    *,
+    platform: Platform,
 ) -> None:
     """Write the agy plugin package for one target's gated hooks into a new directory.
 
     Only <artifact>/gemini/hooks.json and <artifact>/gemini/scripts/ are read; common/
-    and other product overlays are never consulted (ADR-0010 decision 3).
+    and other product overlays are never consulted (ADR-0010 decision 3). Handlers are
+    rendered for ``platform``: ``command`` on Linux, ``commandWindows`` on Windows.
     """
 
     if not hooks:
@@ -915,9 +919,13 @@ def render_gemini_hook_package(
             raise RenderError(f"cannot read gemini hook document {document}: {exc}") from exc
         try:
             groups = validate_gemini_hook_document(payload, document, artifact_name=artifact.name)
+            rendered = {
+                name: render_gemini_hook_group(group, windows=platform is Platform.WINDOWS, path=document)
+                for name, group in groups.items()
+            }
         except GeminiHookError as exc:
             raise RenderError(str(exc)) from exc
-        for group_name, group in groups.items():
+        for group_name, group in rendered.items():
             if group_name in merged:
                 raise RenderError(f"gemini hook group {group_name!r} is declared by more than one hook")
             merged[group_name] = group
@@ -946,12 +954,14 @@ def gemini_hook_package_digest(
     hooks: Sequence[Artifact],
     hook_version: str | None,
     governance_report: GovernanceReport,
+    *,
+    platform: Platform,
 ) -> str:
     """Render into a temporary directory and return the package tree digest."""
 
     with tempfile.TemporaryDirectory(prefix="agentbridge-gemini-hooks-") as temporary:
         package = Path(temporary) / "package"
-        render_gemini_hook_package(hooks, hook_version, governance_report, package)
+        render_gemini_hook_package(hooks, hook_version, governance_report, package, platform=platform)
         return tree_digest(package, ignore_bytecode_caches=True)
 
 

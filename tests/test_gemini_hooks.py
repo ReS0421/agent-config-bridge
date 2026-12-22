@@ -56,7 +56,24 @@ def _gemini_hook(
 
 
 def _valid(name: str = "alpha") -> dict[str, object]:
-    return {name: {"SessionStart": [{"type": "command", "command": "/usr/bin/true", "timeout": 5}]}}
+    return {
+        name: {
+            "SessionStart": [
+                {
+                    "type": "command",
+                    "command": f'sh "$PLUGIN_ROOT/scripts/{name}/run.sh"',
+                    "commandWindows": f'"%PLUGIN_ROOT%\\scripts\\{name}\\run.cmd"',
+                    "timeout": 5,
+                }
+            ]
+        }
+    }
+
+
+def _rendered(name: str, *, windows: bool) -> dict[str, object]:
+    handler = _valid(name)[name]["SessionStart"][0]  # type: ignore[index]
+    command = handler["commandWindows"] if windows else handler["command"]
+    return {"SessionStart": [{"type": "command", "command": command, "timeout": 5}]}
 
 
 def _config(tmp_path: Path, catalog: Path):
@@ -96,7 +113,7 @@ def _handler(**overrides: object) -> dict[str, object]:
         ({"alpha": {"SessionStart": [_handler(timeout=True)]}}, "positive number"),
         (
             {"alpha": {"SessionStart": [_handler(command="${CLAUDE_PLUGIN_ROOT}/run.sh")]}},
-            "agy sets no plugin-root variable",
+            "another product's plugin-root variable",
         ),
         ({"alpha": {"SessionStart": [_handler(command="a\x00b")]}}, "control character"),
     ],
@@ -143,7 +160,9 @@ def test_render_gemini_package_layout(tmp_path: Path) -> None:
     config, resolved = _two_hook_catalog(tmp_path)
     dest = tmp_path / "package"
 
-    render_gemini_hook_package(resolved.hooks_for_target(config.targets[0]), "0.1.0", resolved.report, dest)
+    render_gemini_hook_package(
+        resolved.hooks_for_target(config.targets[0]), "0.1.0", resolved.report, dest, platform=Platform.LINUX
+    )
 
     assert _files(dest) == {"plugin.json", "hooks.json", "scripts/alpha/run.sh", "scripts/beta/run.sh"}
     assert json.loads((dest / "plugin.json").read_text(encoding="utf-8")) == {
@@ -152,8 +171,8 @@ def test_render_gemini_package_layout(tmp_path: Path) -> None:
         "version": "0.1.0",
     }
     assert json.loads((dest / "hooks.json").read_text(encoding="utf-8")) == {
-        "alpha": _valid("alpha")["alpha"],
-        "beta": _valid("beta")["beta"],
+        "alpha": _rendered("alpha", windows=False),
+        "beta": _rendered("beta", windows=False),
     }
     assert not any("COMMON_LEAK" in path.read_text(encoding="utf-8") for path in dest.rglob("*") if path.is_file())
 
@@ -165,7 +184,11 @@ def test_render_gemini_package_requires_gemini_document(tmp_path: Path) -> None:
 
     with pytest.raises(RenderError, match="has no gemini/hooks.json"):
         render_gemini_hook_package(
-            resolved.hooks_for_target(config.targets[0]), "0.1.0", resolved.report, tmp_path / "package"
+            resolved.hooks_for_target(config.targets[0]),
+            "0.1.0",
+            resolved.report,
+            tmp_path / "package",
+            platform=Platform.LINUX,
         )
 
 
@@ -174,14 +197,22 @@ def test_render_gemini_package_requires_version(tmp_path: Path) -> None:
 
     with pytest.raises(RenderError):
         render_gemini_hook_package(
-            resolved.hooks_for_target(config.targets[0]), None, resolved.report, tmp_path / "package"
+            resolved.hooks_for_target(config.targets[0]),
+            None,
+            resolved.report,
+            tmp_path / "package",
+            platform=Platform.LINUX,
         )
 
 
 def test_gemini_package_digest_is_deterministic(tmp_path: Path) -> None:
     config, resolved = _two_hook_catalog(tmp_path)
-    first = gemini_hook_package_digest(resolved.hooks_for_target(config.targets[0]), "0.1.0", resolved.report)
-    second = gemini_hook_package_digest(resolved.hooks_for_target(config.targets[0]), "0.1.0", resolved.report)
+    first = gemini_hook_package_digest(
+        resolved.hooks_for_target(config.targets[0]), "0.1.0", resolved.report, platform=Platform.LINUX
+    )
+    second = gemini_hook_package_digest(
+        resolved.hooks_for_target(config.targets[0]), "0.1.0", resolved.report, platform=Platform.LINUX
+    )
     assert first == second
 
     document = config.catalog / "hooks" / "alpha" / "gemini" / "hooks.json"
@@ -189,7 +220,12 @@ def test_gemini_package_digest_is_deterministic(tmp_path: Path) -> None:
     changed["alpha"]["SessionStart"][0]["timeout"] = 6
     document.write_text(json.dumps(changed), encoding="utf-8")
     resolved = resolve_inventory(discover_catalog(config))
-    assert gemini_hook_package_digest(resolved.hooks_for_target(config.targets[0]), "0.1.0", resolved.report) != first
+    assert (
+        gemini_hook_package_digest(
+            resolved.hooks_for_target(config.targets[0]), "0.1.0", resolved.report, platform=Platform.LINUX
+        )
+        != first
+    )
 
 
 def test_gemini_targets_do_not_select_the_marketplace(tmp_path: Path) -> None:
@@ -268,7 +304,11 @@ def test_gemini_scripts_symlink_into_other_overlay_is_rejected(tmp_path: Path) -
 
     with pytest.raises(RenderError, match="escapes artifact root"):
         render_gemini_hook_package(
-            resolved.hooks_for_target(config.targets[0]), "0.1.0", resolved.report, tmp_path / "package"
+            resolved.hooks_for_target(config.targets[0]),
+            "0.1.0",
+            resolved.report,
+            tmp_path / "package",
+            platform=Platform.LINUX,
         )
 
 
@@ -299,7 +339,11 @@ def test_render_rejects_non_directory_gemini_scripts(tmp_path: Path) -> None:
 
     with pytest.raises(RenderError, match="gemini/scripts must be a real directory"):
         render_gemini_hook_package(
-            resolved.hooks_for_target(config.targets[0]), "0.1.0", resolved.report, tmp_path / "package"
+            resolved.hooks_for_target(config.targets[0]),
+            "0.1.0",
+            resolved.report,
+            tmp_path / "package",
+            platform=Platform.LINUX,
         )
 
 
@@ -392,7 +436,11 @@ def _installed(config, inventory) -> Path:
     resolved = resolve_inventory(inventory)
     destination = _plugin_destination(config)
     render_gemini_hook_package(
-        resolved.hooks_for_target(config.targets[0]), inventory.hook_version, resolved.report, destination
+        resolved.hooks_for_target(config.targets[0]),
+        inventory.hook_version,
+        resolved.report,
+        destination,
+        platform=config.targets[0].platform,
     )
     digest = tree_digest(destination, ignore_bytecode_caches=True)
     _write_marker(destination, digest)
@@ -413,7 +461,7 @@ def test_plan_creates_gemini_hook_plugin_copy(tmp_path: Path) -> None:
     assert action.source == inventory.root / "hooks"
     assert action.source_id == "hooks/gemini-plugin"
     assert action.source_digest == gemini_hook_package_digest(
-        resolved.hooks_for_target(target), inventory.hook_version, resolved.report
+        resolved.hooks_for_target(target), inventory.hook_version, resolved.report, platform=target.platform
     )
     assert not any(a.target == "marketplace" for a in plan.actions)
     assert plan.commands == ()
@@ -424,8 +472,8 @@ def test_plan_reviews_gemini_hook_commands(tmp_path: Path) -> None:
     config, inventory = _plan_config(tmp_path)
     plan = build_plan(config, inventory)
     assert (
-        "target: hook alpha/gemini group='alpha' event=SessionStart type='command' command='/usr/bin/true'"
-        in plan.reviews
+        "target: hook alpha/gemini group='alpha' event=SessionStart type='command' "
+        "command='sh \"$PLUGIN_ROOT/scripts/alpha/run.sh\"'" in plan.reviews
     )
 
 
@@ -658,7 +706,7 @@ def test_gemini_package_uses_target_gated_hooks(tmp_path: Path) -> None:
         (gated,) = resolved.hooks_for_target(target)
         assert gated.name == hook
         assert by_target[target.name].source_digest == gemini_hook_package_digest(
-            (gated,), inventory.hook_version, resolved.report
+            (gated,), inventory.hook_version, resolved.report, platform=target.platform
         )
 
 
@@ -982,8 +1030,8 @@ def test_apply_rejects_package_whose_digest_differs_from_the_plan(tmp_path: Path
     plan = build_plan(config, inventory)
     real_render = applier_module.render_gemini_hook_package
 
-    def tampering_render(hooks, hook_version, report, destination):  # type: ignore[no-untyped-def]
-        real_render(hooks, hook_version, report, destination)
+    def tampering_render(hooks, hook_version, report, destination, **kwargs):  # type: ignore[no-untyped-def]
+        real_render(hooks, hook_version, report, destination, **kwargs)
         (destination / "hooks.json").write_text("{}\n", encoding="utf-8")
 
     applier_module.render_gemini_hook_package = tampering_render  # type: ignore[assignment]
@@ -1193,8 +1241,8 @@ def test_apply_rechecks_plugins_parent_before_writing(tmp_path: Path, monkeypatc
     (victim / "keep").write_text("user data", encoding="utf-8")
     real_render = applier_module.render_gemini_hook_package
 
-    def render_then_swap(hooks, hook_version, report, destination):  # type: ignore[no-untyped-def]
-        real_render(hooks, hook_version, report, destination)
+    def render_then_swap(hooks, hook_version, report, destination, **kwargs):  # type: ignore[no-untyped-def]
+        real_render(hooks, hook_version, report, destination, **kwargs)
         _symlink_to(plugins, outside)
 
     monkeypatch.setattr(applier_module, "render_gemini_hook_package", render_then_swap)
@@ -1204,3 +1252,161 @@ def test_apply_rechecks_plugins_parent_before_writing(tmp_path: Path, monkeypatc
     # Nothing is written through the swapped link, and cleanup never deletes through it.
     assert sorted(path.name for path in outside.iterdir()) == [victim.name]
     assert (victim / "keep").read_text(encoding="utf-8") == "user data"
+
+
+# --- Per-OS rendering (agy runs hooks with /bin/sh on Linux and cmd.exe on Windows) ------------------------------
+
+
+def _tool_group(**overrides: object) -> dict[str, object]:
+    group: dict[str, object] = {"matcher": "*", "hooks": [_handler()]}
+    group.update(overrides)
+    return group
+
+
+def test_catalog_accepts_plugin_root_and_tool_matcher_groups(tmp_path: Path) -> None:
+    catalog = make_catalog(tmp_path / "catalog", skills=())
+    handler = _handler(
+        command='sh "${PLUGIN_ROOT}/scripts/alpha/guard.sh" "$PLUGIN_DATA"',
+        commandWindows='"%PLUGIN_ROOT%\\scripts\\alpha\\guard.cmd" "%PLUGIN_DATA%"',
+    )
+    document = {
+        "alpha": {
+            "SessionStart": [handler],
+            "PreToolUse": [{"matcher": "run_command", "hooks": [handler]}],
+            "PostToolUse": [_tool_group()],
+        }
+    }
+    _gemini_hook(catalog, "alpha", document)
+
+    inventory = discover_catalog(_config(tmp_path, catalog))
+
+    assert [hook.name for hook in inventory.hooks] == ["alpha"]
+
+
+@pytest.mark.parametrize(
+    ("document", "match"),
+    [
+        ({"alpha": {"PreToolUse": [_handler()]}}, "agy ignores bare tool-event handlers"),
+        ({"alpha": {"PostToolUse": [_tool_group(matcher="")]}}, "matcher must be a non-empty string"),
+        ({"alpha": {"PreToolUse": [{"hooks": [_handler()]}]}}, "matcher must be a non-empty string"),
+        ({"alpha": {"PreToolUse": [_tool_group(hooks=[])]}}, "hooks must be a non-empty array"),
+        ({"alpha": {"PreToolUse": [_tool_group(extra=1)]}}, "unsupported matcher group keys: extra"),
+        ({"alpha": {"PreToolUse": ["x"]}}, "must be a matcher group object"),
+        ({"alpha": {"PreToolUse": [_tool_group(hooks=[_handler(type="http")])]}}, "type must be 'command'"),
+        ({"alpha": {"SessionStart": [_tool_group()]}}, "unsupported handler keys: hooks, matcher"),
+        (
+            {"alpha": {"SessionStart": [_handler(command='"%PLUGIN_ROOT%\\run.cmd"')]}},
+            "cmd.exe %VARIABLE% reference",
+        ),
+        (
+            {"alpha": {"SessionStart": [_handler(commandWindows='sh "$PLUGIN_ROOT/run.sh"')]}},
+            "commandWindows uses a \\$VARIABLE reference",
+        ),
+        (
+            {"alpha": {"SessionStart": [_handler(commandWindows="${PLUGIN_DATA}\\x.cmd")]}},
+            "commandWindows uses a \\$VARIABLE reference",
+        ),
+        ({"alpha": {"SessionStart": [_handler(commandWindows="")]}}, "commandWindows must be a non-empty string"),
+        ({"alpha": {"SessionStart": [_handler(commandWindows=3)]}}, "commandWindows must be a non-empty string"),
+        (
+            {"alpha": {"SessionStart": [_handler(commandWindows="%CLAUDE_PLUGIN_ROOT%\\x.cmd")]}},
+            "commandWindows references another product's plugin-root variable",
+        ),
+        ({"alpha": {"SessionStart": [_handler(commandWindows="a\x00b")]}}, "commandWindows contains a control"),
+    ],
+)
+def test_catalog_rejects_invalid_per_os_gemini_hooks(tmp_path: Path, document: object, match: str) -> None:
+    catalog = make_catalog(tmp_path / "catalog", skills=())
+    _gemini_hook(catalog, "alpha", document)
+
+    with pytest.raises(CatalogError, match=match):
+        discover_catalog(_config(tmp_path, catalog))
+
+
+def test_powershell_env_reference_is_allowed_in_command_windows(tmp_path: Path) -> None:
+    catalog = make_catalog(tmp_path / "catalog", skills=())
+    command = 'powershell.exe -NoProfile -Command "& (Join-Path $env:PLUGIN_ROOT scripts\\alpha\\run.ps1)"'
+    _gemini_hook(catalog, "alpha", {"alpha": {"Stop": [_handler(commandWindows=command)]}})
+
+    assert [hook.name for hook in discover_catalog(_config(tmp_path, catalog)).hooks] == ["alpha"]
+
+
+def _per_os_catalog(tmp_path: Path):
+    catalog = make_catalog(tmp_path / "catalog", skills=())
+    handler = {
+        "type": "command",
+        "command": 'sh "$PLUGIN_ROOT/scripts/alpha/guard.sh"',
+        "commandWindows": '"%PLUGIN_ROOT%\\scripts\\alpha\\guard.cmd"',
+        "timeout": 5,
+    }
+    _gemini_hook(
+        catalog,
+        "alpha",
+        {"alpha": {"SessionStart": [handler], "PreToolUse": [{"matcher": "run_command", "hooks": [handler]}]}},
+        scripts={"guard.sh": "exit 0\n", "guard.cmd": "@exit /b 0\r\n"},
+    )
+    config = _config(tmp_path, catalog)
+    return config, resolve_inventory(discover_catalog(config))
+
+
+@pytest.mark.parametrize(
+    ("platform", "command"),
+    [
+        (Platform.LINUX, 'sh "$PLUGIN_ROOT/scripts/alpha/guard.sh"'),
+        (Platform.WINDOWS, '"%PLUGIN_ROOT%\\scripts\\alpha\\guard.cmd"'),
+    ],
+)
+def test_render_gemini_package_selects_command_for_target_os(tmp_path: Path, platform: Platform, command: str) -> None:
+    config, resolved = _per_os_catalog(tmp_path)
+    dest = tmp_path / "package"
+
+    render_gemini_hook_package(
+        resolved.hooks_for_target(config.targets[0]), "0.1.0", resolved.report, dest, platform=platform
+    )
+
+    handler = {"type": "command", "command": command, "timeout": 5}
+    assert json.loads((dest / "hooks.json").read_text(encoding="utf-8")) == {
+        "alpha": {"SessionStart": [handler], "PreToolUse": [{"matcher": "run_command", "hooks": [handler]}]}
+    }
+    assert "commandWindows" not in (dest / "hooks.json").read_text(encoding="utf-8")
+    assert _files(dest) >= {"scripts/alpha/guard.sh", "scripts/alpha/guard.cmd"}
+
+
+def test_gemini_package_digest_differs_per_os(tmp_path: Path) -> None:
+    config, resolved = _per_os_catalog(tmp_path)
+    hooks = resolved.hooks_for_target(config.targets[0])
+
+    linux = gemini_hook_package_digest(hooks, "0.1.0", resolved.report, platform=Platform.LINUX)
+    windows = gemini_hook_package_digest(hooks, "0.1.0", resolved.report, platform=Platform.WINDOWS)
+
+    assert linux != windows
+
+
+def test_render_gemini_package_requires_command_windows_for_windows(tmp_path: Path) -> None:
+    catalog = make_catalog(tmp_path / "catalog", skills=())
+    _gemini_hook(catalog, "alpha", {"alpha": {"PostToolUse": [_tool_group(hooks=[_handler(command="topsecret")])]}})
+    config = _config(tmp_path, catalog)
+    resolved = resolve_inventory(discover_catalog(config))
+    hooks = resolved.hooks_for_target(config.targets[0])
+
+    render_gemini_hook_package(hooks, "0.1.0", resolved.report, tmp_path / "linux", platform=Platform.LINUX)
+    with pytest.raises(
+        RenderError, match="group 0 handler 0 has no commandWindows for a windows gemini target"
+    ) as raised:
+        render_gemini_hook_package(hooks, "0.1.0", resolved.report, tmp_path / "windows", platform=Platform.WINDOWS)
+    assert "topsecret" not in str(raised.value)
+
+
+def test_plan_renders_windows_gemini_hooks_with_command_windows(tmp_path: Path) -> None:
+    config, inventory = _plan_config(tmp_path)
+    target = replace(config.targets[0], platform=Platform.WINDOWS)
+    config = replace(config, targets=(target,))
+    resolved = resolve_inventory(inventory)
+
+    plan = build_plan(config, inventory)
+
+    (action,) = _hook_actions(plan)
+    assert action.source_digest == gemini_hook_package_digest(
+        resolved.hooks_for_target(target), inventory.hook_version, resolved.report, platform=Platform.WINDOWS
+    )
+    assert any("%PLUGIN_ROOT%" in review for review in plan.reviews)
