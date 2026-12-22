@@ -32,6 +32,16 @@ These facts come from the official Antigravity documentation. The
   inside each group. The documented events are `SessionStart`, `PreToolUse`,
   `PostToolUse`, `PreInvocation`, `PostInvocation`, and `Stop`. Timeouts are
   in seconds. User hooks fail open.
+- Verified with agy 1.6.1 on WSL and Windows: tool events (`PreToolUse`,
+  `PostToolUse`) take matcher groups `{"matcher", "hooks"}` and agy silently
+  ignores bare handlers there; the other four events take bare handlers. agy
+  sets `PLUGIN_ROOT` (the plugin directory) and `PLUGIN_DATA`
+  (`~/.gemini/antigravity-cli/plugin_data/<plugin>`) for plugin hooks. It runs
+  hook commands with `/bin/sh` on Linux and `cmd.exe` on Windows, where `$HOME`
+  stays literal and `sh` is not on `PATH`. Hook stdin is a JSON object with
+  camelCase keys (`hookEventName`, `conversationId`, `cwd`, `transcriptPath`,
+  `workspacePaths`, `lastUserInput`, `modelName`; tool events add `toolCall`
+  with `name`, `args`, `id`). The shell tool is `run_command`.
 - A plugin is a directory under `~/.gemini/config/plugins/<name>/`. It holds a
   manifest and its own `hooks.json`, `mcp_config.json`, `skills/`, and
   `rules/`. MCP tools from a plugin are namespaced `<plugin>_<server>`.
@@ -49,8 +59,9 @@ observation comes from reading the code; it was not tested at runtime. Orca
 also writes Gemini CLI hooks into `~/.gemini/settings.json`. Gemini CLI is a
 separate product, and this ADR does not touch that file.
 
-`~/.gemini/skills/` holds 19 Cloudflare skills on WSL. No Bridge projection
-owns them. agy is not documented to read that directory.
+`~/.gemini/skills/` is not owned by any Bridge projection. agy is not
+documented to read it, but agy 1.6.1 does: a skill there loads next to the
+skills from `~/.agents/skills/`.
 
 ## Decision drivers
 
@@ -87,7 +98,9 @@ Two copies of a skill under one name give agy duplicate or ambiguous entries.
 
 The `skills` component is not offered for `gemini` targets. A catalog skill
 reaches agy when it targets Codex on the same platform. `doctor` warns when a
-skill targets `gemini` but no Codex target on that host projects it.
+skill targets `gemini` but no Codex target on that host projects it, and
+warns when `~/.gemini/skills/` has entries, because agy reads that directory
+too and a skill in both places loads twice.
 
 ### Instructions: `~/.gemini/config/rules/*.md` vs one `GEMINI.md`
 
@@ -117,8 +130,14 @@ is 9.6 KB, well inside the 24 KB per-file limit.
    `gemini/hooks.json`, written in agy's own schema: one group key with agy
    event names. `common/` and the other products' documents are never
    translated into it, following ADR-0004's rule against invented
-   translations. Commands use absolute or `$HOME`-based paths, because agy is
-   not documented to set a plugin-root variable. The renderer merges every
+   translations. agy runs hook commands with `/bin/sh` on Linux and `cmd.exe`
+   on Windows, which share no variable syntax, so a handler carries `command`
+   for Linux and may carry `commandWindows` for Windows. The renderer emits
+   the one that matches the target platform as `command` and never writes
+   `commandWindows`; a Windows target whose selected handler has no
+   `commandWindows` fails the plan. Commands locate scripts through agy's
+   `PLUGIN_ROOT` (`"$PLUGIN_ROOT/..."` on Linux, `"%PLUGIN_ROOT%\..."` on
+   Windows), so the package digest differs per OS. The renderer merges every
    selected artifact into one product plugin, `agent-config-bridge-hooks`,
    which is versioned by `catalog/hooks/.version` (ADR-0003). The rule is
    enforced in `plan`: when an owned installed plugin's digest differs from
@@ -193,26 +212,52 @@ Facts settled while building the product; they refine the Decision above.
   from `gemini` fails closed with the "restore the previous target identity"
   error.
 - **Hook schema allowlist.** Exactly one group, named after the hook; the six
-  documented events; `command` handlers with `type`, `command`, and `timeout`
-  only (finite positive timeout); no plugin-root variable; no control
-  characters. `gemini/scripts` must be a real directory and `gemini/hooks.json`
+  documented events; bare handlers on lifecycle events and
+  `{"matcher", "hooks"}` groups (non-empty string matcher) on tool events;
+  `command` handlers with `type`, `command`, optional `commandWindows`, and
+  optional finite positive `timeout`; no control characters; no other
+  product's plugin-root variable (`CLAUDE_PLUGIN_ROOT` and the like). `command`
+  must not use `%PLUGIN_ROOT%`/`%PLUGIN_DATA%`, and `commandWindows` must not
+  use `$PLUGIN_ROOT`/`${PLUGIN_DATA}`, because the other shell leaves them
+  literal. `gemini/scripts` must be a real directory and `gemini/hooks.json`
   a regular file.
+- **Windows hook commands.** Prefer a `.cmd` script
+  (`"%PLUGIN_ROOT%\scripts\<hook>\<file>.cmd"`), which `cmd.exe` runs with no
+  interpreter on `PATH`; `powershell.exe -NoProfile -NonInteractive
+  -ExecutionPolicy Bypass -File "..."` and `py -3 "..."` also work. Avoid
+  `python3`, which can resolve to the Microsoft Store stub, and bare `python`,
+  which depends on `PATH` order. Quote `%PLUGIN_ROOT%`; user profiles can
+  contain spaces. All four forms ran in agy 1.6.1 with a profile path that
+  contained a space.
 - **Doctor.** Never edits or reports values of Orca's `hooks.json`; it reports
   only whether an `orca-status` group exists (bounded read, `O_NOFOLLOW`,
   `O_NONBLOCK`). It warns on a non-empty `<config_home>/AGENTS.md` (follows
-  symlinks like agy, never opens devices or FIFOs). `skills.gemini-projection`
+  symlinks like agy, never opens devices or FIFOs) and on a non-empty
+  `~/.gemini/skills` (`gemini.skills-dir`). It reads agy's
+  `plugins.agent-config-bridge-hooks.enabled` in `<config_home>/config.json`
+  (bounded, `O_NOFOLLOW`, never written): `false` is a `hooks.disabled`
+  warning, and a missing entry is informational because agy seeds `true` when
+  it first discovers the plugin. `skills.gemini-projection`
   warns when gemini-targeted skills are missing from a same-platform Codex
   `.agents/skills`. Marketplace preflight and `settings.json` hook checks are
   skipped for gemini.
 - **Never written by the Bridge:** `<config_home>/hooks.json`,
   `<config_home>/AGENTS.md`, `~/.gemini/antigravity-cli/settings.json`, and
   `~/.gemini/GEMINI.md`.
-- **Verified with agy 1.5.30 in a sandbox `HOME`** (Verification items 1 and 5,
-  partially): a plugin directory with `plugin.json` and `hooks.json` is
-  auto-discovered and passes `agy plugin validate`; `agy mcp add` writes
-  `{"mcpServers":{"<n>":{"disabled":false,"serverUrl":...}}}`. Not yet verified
-  (needs login): hook firing, `GEMINI.md` loading, `~/.agents/skills` reading,
-  the Windows hook shell, and the Windows launcher type.
+- **Verified with agy 1.5.30 in a sandbox `HOME`**: a plugin directory with
+  `plugin.json` and `hooks.json` is auto-discovered and passes
+  `agy plugin validate`; `agy mcp add` writes
+  `{"mcpServers":{"<n>":{"disabled":false,"serverUrl":...}}}`.
+- **Verified with agy 1.6.1 on WSL and Windows** (logged-in `agy -p` in
+  sandbox homes): plugin hooks and `<config_home>/hooks.json` groups both fire;
+  agy seeds `config.json` `plugins.<name>.enabled = true` on first discovery;
+  `<config_home>/GEMINI.md` is loaded; `~/.agents/skills` and
+  `~/.gemini/skills` are both loaded; a `serverUrl` entry for loopback SAMC
+  (`http://127.0.0.1:7337/mcp`) lists and calls its tools, and Windows agy
+  reaches it through WSL localhost forwarding; the Windows launcher is
+  `agy.exe` under `%LOCALAPPDATA%\agy\bin`; the Windows layout matches under
+  `%USERPROFILE%`. The Windows hook shell is `cmd.exe`, which is why hooks
+  are rendered per OS.
 
 ## Consequences
 
@@ -230,10 +275,11 @@ Facts settled while building the product; they refine the Decision above.
   `~/.agents/skills/` loads into agy sessions.
 - The Bridge cannot write global rules for agy that differ per file. All agy
   policy is in one file, bounded by the 20,000-token budget.
-- agy loads the plugin directory. A plugin-enablement switch in agy's own
-  `config.json` could disable it, and the Bridge does not own that switch.
-  `agy plugin list --json` exists (verified in a sandbox), but `doctor` does
-  not call it yet, so it reports that enablement is not verified.
+- agy loads the plugin directory. The plugin-enablement switch in agy's own
+  `config.json` can disable it, and the Bridge does not own that switch;
+  `doctor` only reads it and warns when it is `false`.
+- Every selected gemini hook handler needs a `commandWindows` before a
+  Windows gemini target can select it.
 
 ### Security
 
@@ -253,14 +299,19 @@ Confirm each item on a real `agy` installation on WSL and Windows. Record the
 agy version for each.
 
 1. Plugins under `~/.gemini/config/plugins/` load without being registered,
-   and the hooks in them fire.
-2. `~/.agents/skills/` is read, and `~/.gemini/skills/` is not.
-3. `~/.gemini/config/GEMINI.md` is always loaded. The demotion threshold was
-   measured: files above 24,000 bytes become an on-demand pointer.
-4. `serverUrl` works with the loopback SAMC endpoint.
+   and the hooks in them fire. Verified (agy 1.6.1, WSL and Windows).
+2. `~/.agents/skills/` is read, and `~/.gemini/skills/` is not. Wrong:
+   both are read (agy 1.6.1); `doctor` warns `gemini.skills-dir`.
+3. `~/.gemini/config/GEMINI.md` is always loaded (verified, agy 1.6.1). The
+   demotion threshold was measured: files above 24,000 bytes become an
+   on-demand pointer. Not yet measured.
+4. `serverUrl` works with the loopback SAMC endpoint. Verified (agy 1.6.1,
+   WSL; Windows through WSL localhost forwarding).
 5. `~/.gemini/config/mcp_config.json` is read by the CLI, not only by the IDE.
-6. The Windows paths are the same layout under `%USERPROFILE%`.
-7. Whether agy sets a plugin-root variable for hook commands.
+   Verified (agy 1.6.1).
+6. The Windows paths are the same layout under `%USERPROFILE%`. Verified.
+7. Whether agy sets a plugin-root variable for hook commands. It does:
+   `PLUGIN_ROOT` and `PLUGIN_DATA` (agy 1.6.1, both hosts).
 8. Which keys agy, the IDE, or the desktop app write in
    `antigravity-cli/settings.json` and `mcp_config.json`, including appends to
    `permissions.*`.
@@ -268,17 +319,22 @@ agy version for each.
 10. That a plugin `PreToolUse` hook returning `ask` prompts before
     `git push`, and the exact name of the shell tool.
 11. Which shell agy uses to run hook commands on Windows, whether `$HOME`
-    expands there, and whether a Windows-specific command field exists. One
-    rendered `gemini/hooks.json` serves both hosts.
+    expands there, and whether a Windows-specific command field exists.
+    `cmd.exe`; `$HOME` stays literal; no agy field was found, so the Bridge
+    renders `commandWindows` per target (agy 1.6.1).
 12. agy accepts the `.agent-config-bridge.json` marker in the plugin
     directory: `agy plugin validate` passed with it (agy 1.5.30, sandbox).
     Verified.
 13. agy ignores dot-prefixed staging directories under `plugins/`.
 14. agy picks up changed plugin content after a version bump.
 15. Hook scripts run when the command calls them through an interpreter
-    (`sh`, `python3`), since the digest does not cover file modes.
+    (`sh`, `python3`), since the digest does not cover file modes. Verified
+    with `sh` on Linux and `.cmd`, `powershell.exe -File`, `py -3`, and
+    `python` on Windows (agy 1.6.1).
 16. The Windows agy launcher type (executable, `.cmd`, or other), for
-    `doctor`'s executable check.
+    `doctor`'s executable check. `agy.exe` (agy 1.6.1).
+17. Tool-event hooks need matcher groups. Verified: agy 1.6.1 ignores bare
+    `PreToolUse`/`PostToolUse` handlers.
 
 ## Follow-ups
 
@@ -287,7 +343,8 @@ agy version for each.
 - Move `_gemini_plugins_parent_is_safe` and `_render_gemini_hook_package` into
   a public `gemini_plugin` module.
 - `LeafMcpLayout` fields for the config path, renderer, and label.
-- A doctor check via `agy plugin list --json`.
+- A doctor check via `agy plugin list --json`, which would also cover
+  enablement set outside `config.json`.
 
 ## Related decisions
 

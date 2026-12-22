@@ -91,7 +91,7 @@ database.
 | Codex Desktop       | Native PowerShell or WSL2 agent mode                   | No native Linux Desktop target documented | WSL2 agent mode uses a Linux target                       | Uses the active Codex environment                                   |
 | Claude Code CLI     | Targeted                                               | Targeted                                  | Targeted as a separate Linux home                         | Custom `CLAUDE_CONFIG_DIR` is modeled through `config_home`         |
 | Claude Code Desktop | Local sessions targeted; SSH is a separate remote home | Linux beta Local sessions targeted        | Desktop WSL sessions exist, but Plugins are not available | Plugins are available in Local/SSH, not Remote (cloud)/WSL sessions |
-| Antigravity CLI (`agy`, `gemini`) | Targeted for Instructions, Hooks, MCP; Windows hook shell unverified | Targeted | Targeted as a separate Linux home | Target-local plugin directory under `<config_home>/plugins/`; no registration |
+| Antigravity CLI (`agy`, `gemini`) | Targeted for Instructions, Hooks (`cmd.exe`, `commandWindows`), MCP | Targeted | Targeted as a separate Linux home | Target-local plugin directory under `<config_home>/plugins/`; no registration |
 
 Codex Desktop for Windows can use native PowerShell or a WSL2 agent environment.
 When WSL2 is selected, configure a Linux target: Linux paths, link behavior, and
@@ -425,11 +425,15 @@ package changes.
 ### Antigravity CLI (`gemini`)
 
 agy hooks are not the Codex or Claude Code format and are never translated.
-Hook artifacts supply `gemini/hooks.json` (one group named after the hook, the
-six documented events, `command` handlers with `type`/`command`/`timeout`
-only, finite positive timeout, no plugin-root variable, no control characters;
-`gemini/scripts` must be a real directory and `gemini/hooks.json` a regular
-file). The selected artifacts are merged into the target-local plugin
+Hook artifacts supply `gemini/hooks.json`: one group named after the hook and
+the six documented events. `SessionStart`, `PreInvocation`, `PostInvocation`,
+and `Stop` take `command` handlers; `PreToolUse` and `PostToolUse` take matcher
+groups `{"matcher": "<tool or *>", "hooks": [handlers]}`, because agy silently
+ignores bare handlers on tool events. A handler has `type`, `command`, an
+optional `commandWindows`, and an optional finite positive `timeout`; no
+control characters and no other product's plugin-root variable. `gemini/scripts`
+must be a real directory and `gemini/hooks.json` a regular file.
+The selected artifacts are merged into the target-local plugin
 `<config_home>/plugins/agent-config-bridge-hooks/`, versioned by
 `catalog/hooks/.version`: when the rendered content differs from an owned
 installed plugin whose `plugin.json` `version` still equals that file, `plan`
@@ -440,13 +444,32 @@ registration and no marketplace preflight; `settings.json` hook checks are
 skipped for gemini.
 
 Scripts install at
-`<config_home>/plugins/agent-config-bridge-hooks/scripts/<hook>/<file>`. agy sets
-no plugin-root variable and runs commands with the workspace as the working
-directory, so commands must use an absolute or `$HOME`-based path, for example
-`$HOME/.gemini/config/plugins/agent-config-bridge-hooks/scripts/<hook>/<file>`
-(stable because `config_home` is fixed), and must call an interpreter
-explicitly (`sh`, `python3`): the tree digest does not cover file modes, so an
-executable bit is not guaranteed.
+`<config_home>/plugins/agent-config-bridge-hooks/scripts/<hook>/<file>`. agy runs
+commands with the workspace as the working directory and sets `PLUGIN_ROOT`
+(the plugin directory) and `PLUGIN_DATA`
+(`~/.gemini/antigravity-cli/plugin_data/<plugin>`) for plugin hooks. agy runs
+hook commands with `/bin/sh` on Linux and with `cmd.exe` on Windows, so each
+target gets its own rendering:
+
+- Linux targets get `command`, for example
+  `sh "$PLUGIN_ROOT/scripts/<hook>/<file>.sh"`. `plan` rejects a `%NAME%`
+  reference to `PLUGIN_ROOT` or `PLUGIN_DATA` in `command`.
+- Windows targets get `commandWindows` written as `command`; a selected
+  handler without `commandWindows` fails the plan for a Windows target, and
+  `$PLUGIN_ROOT` or `${PLUGIN_DATA}` in it is rejected because `cmd.exe` leaves
+  it literal. Prefer a `.cmd` script, `"%PLUGIN_ROOT%\scripts\<hook>\<file>.cmd"`:
+  `cmd.exe` runs it without any interpreter on `PATH`. For PowerShell use
+  `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File
+  "%PLUGIN_ROOT%\scripts\<hook>\<file>.ps1"`. For Python use `py -3`; `python3`
+  may resolve to the Microsoft Store stub and bare `python` depends on `PATH`
+  order. Quote `%PLUGIN_ROOT%`, because user profiles can contain spaces.
+
+`commandWindows` never reaches the rendered `hooks.json`. Commands must call an
+interpreter or a `.cmd` file explicitly: the tree digest does not cover file
+modes, so an executable bit is not guaranteed. Hook input on stdin is a JSON
+object with camelCase keys (`hookEventName`, `conversationId`, `cwd`,
+`transcriptPath`, `workspacePaths`, and on tool events `toolCall` with `name`,
+`args`, and `id`; the shell tool is `run_command`).
 
 In governance audit mode, a gemini-only hook (only `gemini/hooks.json`) makes
 the Codex and Claude Code hook targets fail the plan, and adding a gemini hooks
@@ -633,14 +656,20 @@ reconcile it to empty.
   `gemini/hooks.json`; prefer required-mode governance with per-target
   selection.
 - `gemini` targets have no `settings` (agy's `antigravity-cli/settings.json` is
-  never written), no `skills` component (Skills arrive through a Codex target's
-  `~/.agents/skills`), and no check that agy has the hook plugin enabled.
-  Verified with agy 1.5.30 in a sandbox `HOME`: a plugin directory with
-  `plugin.json` and `hooks.json` is auto-discovered and passes
-  `agy plugin validate`, and `agy mcp add` writes
-  `{"mcpServers":{"<n>":{"disabled":false,"serverUrl":...}}}`. Not yet
-  verified (needs login): hook firing, `GEMINI.md` loading, reading
-  `~/.agents/skills`, the Windows hook shell, and the Windows launcher type.
+  never written) and no `skills` component (Skills arrive through a Codex
+  target's `~/.agents/skills`). agy also loads skills from `~/.gemini/skills`,
+  which the Bridge does not own; `doctor` warns `gemini.skills-dir` when it has
+  entries, because a skill there and in `~/.agents/skills` loads twice.
+- `doctor` reads agy's own `plugins.agent-config-bridge-hooks.enabled` in
+  `<config_home>/config.json` (bounded, `O_NOFOLLOW`, never written): `false`
+  is a `hooks.disabled` warning; a missing entry is informational, because agy
+  sets it to `true` when it first discovers the plugin.
+- Verified with agy 1.6.1 on WSL and Windows (sandbox homes): plugin and
+  `hooks.json` hooks fire for `agy -p`; `<config_home>/GEMINI.md`,
+  `~/.agents/skills`, and `~/.gemini/skills` are loaded; a `serverUrl` entry
+  for a loopback MCP server works, and Windows agy reaches a WSL loopback
+  server through WSL localhost forwarding; the Windows launcher is `agy.exe`
+  under `%LOCALAPPDATA%\agy\bin`.
 
 ## Official references
 
