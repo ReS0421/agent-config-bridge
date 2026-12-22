@@ -345,18 +345,26 @@ def test_doctor_gemini_skill_projection(tmp_path: Path) -> None:
     assert "extra, hello" in warning.message
 
 
-def test_doctor_skips_marketplace_preflight_for_gemini(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("platform", [None, Platform.WINDOWS, Platform.LINUX], ids=["host", "windows", "linux"])
+def test_doctor_skips_marketplace_preflight_for_gemini(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: Platform | None
+) -> None:
     def fail(*args: object, **kwargs: object) -> str:
         raise AssertionError("probe_marketplace_source must not run for gemini")
 
     monkeypatch.setattr(doctor_module, "probe_marketplace_source", fail)
     config = _host_config(tmp_path, codex_components=frozenset({Component.MCP}))
+    if platform is not None:
+        config = replace(config, targets=tuple(replace(target, platform=platform) for target in config.targets))
     hook = config.catalog / "hooks" / "alpha" / "gemini"
     hook.mkdir(parents=True)
-    (hook / "hooks.json").write_text(
-        json.dumps({"alpha": {"SessionStart": [{"type": "command", "command": "/usr/bin/true", "timeout": 5}]}}),
-        encoding="utf-8",
-    )
+    handler = {
+        "type": "command",
+        "command": 'sh "$PLUGIN_ROOT/scripts/alpha/run.sh"',
+        "commandWindows": '"%PLUGIN_ROOT%\\scripts\\alpha\\run.cmd"',
+        "timeout": 5,
+    }
+    (hook / "hooks.json").write_text(json.dumps({"alpha": {"SessionStart": [handler]}}), encoding="utf-8")
     (config.catalog / "hooks" / ".version").write_text("0.1.0\n", encoding="utf-8")
     monkeypatch.setenv("PATH", "")
 
