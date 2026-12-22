@@ -333,7 +333,9 @@ The `gemini` product has no marketplace package. Its hook plugin is rendered by
 a separate agy renderer from each artifact's `gemini/hooks.json`
 (`gemini_hooks.py` validates the schema without importing other Bridge modules),
 merged into one `agent-config-bridge-hooks` plugin, and installed by `apply`
-into `<config_home>/plugins/`. agy hook documents are never derived from
+into `<config_home>/plugins/`. Each handler is rendered for the target OS:
+`command` for Linux (`/bin/sh`) and `commandWindows` for Windows (`cmd.exe`), so
+the package digest differs per OS. agy hook documents are never derived from
 `common/` or the Codex/Claude Code documents.
 
 Every immutable build contains both marketplace documents and an integrity

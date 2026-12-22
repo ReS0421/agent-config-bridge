@@ -636,7 +636,11 @@ def _apply_gemini_hook_plugin(
         with tempfile.TemporaryDirectory(prefix="agentbridge-gemini-hooks-") as staging:
             package = Path(staging) / GEMINI_HOOK_PLUGIN_NAME
             render_gemini_hook_package(
-                resolved.hooks_for_target(target), inventory.hook_version, resolved.report, package
+                resolved.hooks_for_target(target),
+                inventory.hook_version,
+                resolved.report,
+                package,
+                platform=target.platform,
             )
             if not _gemini_plugins_parent_is_safe(target):
                 raise ApplyError(f"plugins parent changed to an unsupported type after planning: {action.target}")

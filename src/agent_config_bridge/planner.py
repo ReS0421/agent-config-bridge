@@ -13,7 +13,7 @@ from pathlib import Path
 
 from agent_config_bridge.catalog import Artifact, CatalogInventory
 from agent_config_bridge.filesystem import managed_copy_digest_matches, read_managed_marker, tree_digest
-from agent_config_bridge.gemini_hooks import GEMINI_HOOK_PLUGIN_NAME, GEMINI_HOOK_SOURCE_ID
+from agent_config_bridge.gemini_hooks import GEMINI_HOOK_PLUGIN_NAME, GEMINI_HOOK_SOURCE_ID, iter_gemini_handlers
 from agent_config_bridge.governance import ResolvedInventory, resolve_inventory
 from agent_config_bridge.instructions import (
     InstructionFile,
@@ -1624,7 +1624,7 @@ def _plan_gemini_hook_plugin(
             return conflict(removal, "previously managed hook plugin was modified after installation")
         return replace(removal, source_digest=installed), []
 
-    digest, merged = _render_gemini_hook_package(hooks, inventory, resolved)
+    digest, merged = _render_gemini_hook_package(hooks, inventory, resolved, target.platform)
     reviews = _gemini_hook_reviews(target, merged)
     base = replace(base, source_digest=digest)
     if not _gemini_plugins_parent_is_safe(target):
@@ -1701,12 +1701,13 @@ def _render_gemini_hook_package(
     hooks: tuple[Artifact, ...],
     inventory: CatalogInventory,
     resolved: ResolvedInventory,
+    platform: Platform,
 ) -> tuple[str, dict[str, object]]:
-    """Render the package once; return its tree digest and the merged hooks.json that digest covers."""
+    """Render the package once for ``platform``; return its tree digest and the merged hooks.json it covers."""
 
     with tempfile.TemporaryDirectory(prefix="agentbridge-gemini-hooks-") as temporary:
         package = Path(temporary) / "package"
-        render_gemini_hook_package(hooks, inventory.hook_version, resolved.report, package)
+        render_gemini_hook_package(hooks, inventory.hook_version, resolved.report, package, platform=platform)
         merged = json.loads((package / "hooks.json").read_text(encoding="utf-8"))
         return tree_digest(package, ignore_bytecode_caches=True), merged
 
@@ -1714,12 +1715,11 @@ def _render_gemini_hook_package(
 def _gemini_hook_reviews(target: TargetConfig, merged: dict[str, object]) -> list[str]:
     reviews: list[str] = []
     for group, events in merged.items():
-        for event, handlers in events.items():  # type: ignore[attr-defined]
-            for handler in handlers:
-                reviews.append(
-                    f"{target.name}: hook {group}/gemini group={group!r} event={event} "
-                    f"type={handler['type']!r} command={handler['command']!r}"
-                )
+        for event, handler in iter_gemini_handlers(events):  # type: ignore[arg-type]
+            reviews.append(
+                f"{target.name}: hook {group}/gemini group={group!r} event={event} "
+                f"type={handler['type']!r} command={handler['command']!r}"
+            )
     return reviews
 
 

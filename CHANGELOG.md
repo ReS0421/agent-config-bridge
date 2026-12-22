@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- gemini hooks are rendered per target OS (ADR-0010, verified with agy 1.6.1):
+  agy runs hook commands with `/bin/sh` on Linux and `cmd.exe` on Windows.
+  A handler may add `commandWindows`, which Windows targets render as
+  `command`; a Windows target whose selected handler lacks it fails the plan.
+  Commands may use agy's `PLUGIN_ROOT` and `PLUGIN_DATA` (previously
+  rejected); a `$` reference to them in `commandWindows`, a `%` reference in
+  `command`, or another product's plugin-root variable is rejected.
+  `PreToolUse` and `PostToolUse` now require matcher groups
+  (`{"matcher", "hooks"}`), because agy ignores bare handlers there; catalogs
+  with bare tool-event handlers no longer validate.
+- `doctor` reads agy's plugin enablement from `<config_home>/config.json`:
+  `hooks.disabled` warns when agy has disabled the Bridge hook plugin.
+
+### Added
+
+- `doctor` warns `gemini.skills-dir` when `~/.gemini/skills` has entries:
+  agy loads it next to `~/.agents/skills`, so a skill in both loads twice.
+
 ## [0.3.10] - 2026-12-18
 
 ### Added

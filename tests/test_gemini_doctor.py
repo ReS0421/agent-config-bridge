@@ -13,7 +13,7 @@ from agent_config_bridge import cli
 from agent_config_bridge import doctor as doctor_module
 from agent_config_bridge.catalog import discover_catalog
 from agent_config_bridge.doctor import CheckLevel, DoctorCheck, run_doctor
-from agent_config_bridge.models import BridgeConfig, Component, Product
+from agent_config_bridge.models import BridgeConfig, Component, Platform, Product
 from agent_config_bridge.planner import build_plan
 from agent_config_bridge.platforms import current_platform
 from tests.conftest import make_catalog, make_config
@@ -345,18 +345,26 @@ def test_doctor_gemini_skill_projection(tmp_path: Path) -> None:
     assert "extra, hello" in warning.message
 
 
-def test_doctor_skips_marketplace_preflight_for_gemini(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("platform", [None, Platform.WINDOWS, Platform.LINUX], ids=["host", "windows", "linux"])
+def test_doctor_skips_marketplace_preflight_for_gemini(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: Platform | None
+) -> None:
     def fail(*args: object, **kwargs: object) -> str:
         raise AssertionError("probe_marketplace_source must not run for gemini")
 
     monkeypatch.setattr(doctor_module, "probe_marketplace_source", fail)
     config = _host_config(tmp_path, codex_components=frozenset({Component.MCP}))
+    if platform is not None:
+        config = replace(config, targets=tuple(replace(target, platform=platform) for target in config.targets))
     hook = config.catalog / "hooks" / "alpha" / "gemini"
     hook.mkdir(parents=True)
-    (hook / "hooks.json").write_text(
-        json.dumps({"alpha": {"SessionStart": [{"type": "command", "command": "/usr/bin/true", "timeout": 5}]}}),
-        encoding="utf-8",
-    )
+    handler = {
+        "type": "command",
+        "command": 'sh "$PLUGIN_ROOT/scripts/alpha/run.sh"',
+        "commandWindows": '"%PLUGIN_ROOT%\\scripts\\alpha\\run.cmd"',
+        "timeout": 5,
+    }
+    (hook / "hooks.json").write_text(json.dumps({"alpha": {"SessionStart": [handler]}}), encoding="utf-8")
     (config.catalog / "hooks" / ".version").write_text("0.1.0\n", encoding="utf-8")
     monkeypatch.setenv("PATH", "")
 
@@ -387,9 +395,102 @@ def test_doctor_gemini_hook_feature_check(tmp_path: Path) -> None:
     assert gemini.level is CheckLevel.INFO
     assert gemini.message == (
         f"agy loads plugins from {home / 'plugins'} without registration; "
-        "whether agy has the plugin enabled is not verified"
+        f"{home / 'config.json'} is absent; agy enables a new plugin on first discovery"
     )
     assert "hooks.config-unreadable" not in checks
+
+
+@pytest.mark.parametrize(
+    ("document", "code", "level", "fragment"),
+    [
+        (
+            {"plugins": {"agent-config-bridge-hooks": {"enabled": True}, "swarm": {"enabled": True}}},
+            "hooks.enabled",
+            CheckLevel.OK,
+            "plugin enabled",
+        ),
+        (
+            {"plugins": {"agent-config-bridge-hooks": {"enabled": False}}},
+            "hooks.disabled",
+            CheckLevel.WARNING,
+            "Bridge hooks do not run",
+        ),
+        ({"plugins": {"swarm": {"enabled": False}}}, "hooks.enabled", CheckLevel.INFO, "no enablement entry yet"),
+        ([], "hooks.enabled", CheckLevel.INFO, "could not be parsed"),
+    ],
+)
+def test_doctor_reads_agy_plugin_enablement(
+    tmp_path: Path, document: object, code: str, level: CheckLevel, fragment: str
+) -> None:
+    config = _host_config(tmp_path)
+    home = _gemini_home(config)
+    home.mkdir(parents=True)
+    (home / "config.json").write_text(json.dumps(document), encoding="utf-8")
+
+    checks = _doctor(config)
+
+    gemini = next(check for check in checks[code] if check.target == "agy")
+    assert gemini.level is level
+    assert fragment in gemini.message
+    assert (home / "config.json").read_text(encoding="utf-8") == json.dumps(document)
+
+
+def test_doctor_does_not_follow_agy_config_json_symlink(tmp_path: Path) -> None:
+    config = _host_config(tmp_path)
+    home = _gemini_home(config)
+    home.mkdir(parents=True)
+    real = tmp_path / "elsewhere.json"
+    real.write_text(json.dumps({"plugins": {"agent-config-bridge-hooks": {"enabled": True}}}), encoding="utf-8")
+    try:
+        (home / "config.json").symlink_to(real)
+    except OSError as exc:  # pragma: no cover - host without symlinks
+        pytest.skip(f"symlinks unavailable: {exc}")
+
+    gemini = next(check for check in _doctor(config)["hooks.enabled"] if check.target == "agy")
+
+    assert gemini.level is CheckLevel.INFO
+    assert "could not be inspected" in gemini.message
+
+
+def _gemini_skills(config: BridgeConfig) -> Path:
+    return config.targets[1].user_home / ".gemini" / "skills"
+
+
+def test_doctor_warns_when_gemini_skills_dir_has_content(tmp_path: Path) -> None:
+    config = _host_config(tmp_path)
+    skill = _gemini_skills(config) / "cloudflare"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("---\nname: cloudflare\n---\n", encoding="utf-8")
+
+    (warning,) = _doctor(config)["gemini.skills-dir"]
+
+    assert warning.level is CheckLevel.WARNING
+    assert warning.target == "agy"
+    assert str(_gemini_skills(config)) in warning.message
+    assert "loads twice" in warning.message
+    assert skill.joinpath("SKILL.md").exists()
+
+
+@pytest.mark.parametrize("state", ["absent", "empty", "file"])
+def test_doctor_is_quiet_when_gemini_skills_dir_is_empty_or_absent(tmp_path: Path, state: str) -> None:
+    config = _host_config(tmp_path)
+    root = _gemini_skills(config)
+    if state == "empty":
+        root.mkdir(parents=True)
+    elif state == "file":
+        root.parent.mkdir(parents=True)
+        root.write_text("x", encoding="utf-8")
+
+    assert "gemini.skills-dir" not in _doctor(config)
+
+
+def test_doctor_skips_gemini_skills_dir_for_non_host_platform(tmp_path: Path) -> None:
+    config = _host_config(tmp_path)
+    (_gemini_skills(config) / "x").mkdir(parents=True)
+    other = Platform.WINDOWS if current_platform() is not Platform.WINDOWS else Platform.LINUX
+    config = replace(config, targets=(config.targets[0], replace(config.targets[1], platform=other)))
+
+    assert "gemini.skills-dir" not in _doctor(config)
 
 
 @pytest.mark.skipif(not os.path.exists(os.devnull) or os.name != "posix", reason="needs a POSIX device node")
