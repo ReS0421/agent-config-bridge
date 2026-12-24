@@ -86,10 +86,11 @@ Configuration schema version 1 has bridge-wide settings and explicit targets:
 schema_version = 1
 
 [bridge]
-catalog = "/path/to/agent-catalog"
-state_dir = "/path/to/bridge-state"
+catalog = "./catalog"
+state_dir = "./.agentbridge"
 link_mode = "auto"
-components = ["skills", "plugins", "hooks", "settings", "schedules", "instructions", "mcp"]
+# On Linux and Windows, add "schedules" to match the defaults from init.
+components = ["skills", "plugins", "hooks", "settings", "instructions", "mcp"]
 
 [[targets]]
 name = "local-codex"

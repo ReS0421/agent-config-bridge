@@ -130,7 +130,12 @@ Create a new bridge catalog:
 
 ```bash
 agentbridge init
+agentbridge validate
+agentbridge plan
 ```
+
+`init` enables schedules on Linux and Windows. On macOS it creates the
+`catalog/schedules` directory but leaves schedules out of both targets.
 
 Or migrate existing user Skill roots into a private canonical catalog before
 configuring targets:
@@ -325,7 +330,8 @@ schema_version = 1
 catalog = "./catalog"
 state_dir = "./.agentbridge"
 link_mode = "auto" # auto | symlink | copy
-components = ["skills", "plugins", "hooks", "settings", "schedules", "instructions", "mcp"]
+# On Linux and Windows, add "schedules" to match the defaults from init.
+components = ["skills", "plugins", "hooks", "settings", "instructions", "mcp"]
 
 [bridge.retention]
 marketplace_builds = 20

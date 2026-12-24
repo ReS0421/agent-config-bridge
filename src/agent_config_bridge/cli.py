@@ -71,6 +71,7 @@ from agent_config_bridge.planner import (
     plan_claude_mcp,
 )
 from agent_config_bridge.platforms import (
+    SCHEDULER_PLATFORMS,
     UnsupportedPlatformError,
     current_platform,
     product_command,
@@ -807,16 +808,20 @@ def _command_init(args: argparse.Namespace) -> int:
     if config_path.exists() and not args.force:
         raise ConfigError(f"config already exists (use --force to replace it): {config_path}")
 
+    components = list(Component)
+    if current_platform() not in SCHEDULER_PLATFORMS:
+        components.remove(Component.SCHEDULES)
+
     catalog = config_path.parent / "catalog"
-    for group in ("skills", "plugins", "hooks", "settings", "schedules", "instructions", "mcp"):
+    for group in Component:
         (catalog / group).mkdir(parents=True, exist_ok=True)
-    template = """schema_version = 1
+    template = f"""schema_version = 1
 
 [bridge]
 catalog = "./catalog"
 state_dir = "./.agentbridge"
 link_mode = "auto"
-components = ["skills", "plugins", "hooks", "settings", "schedules", "instructions", "mcp"]
+components = {json.dumps(components)}
 
 [bridge.retention]
 marketplace_builds = 20

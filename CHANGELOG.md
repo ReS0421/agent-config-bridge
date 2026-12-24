@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- On macOS, `agentbridge init` now omits unsupported schedules from the
+  starter configuration so `validate` and `plan` work immediately.
+
 ## [0.3.11] - 2026-12-22
 
 ### Changed

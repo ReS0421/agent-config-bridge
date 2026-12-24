@@ -399,6 +399,27 @@ def test_init_creates_starter_config_and_refuses_unconfirmed_overwrite(
     assert "config already exists" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("platform", [host for host in Platform if host != Platform.AUTO])
+def test_init_config_loads_on_host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: Platform) -> None:
+    """The generated auto targets must work on the host that created them."""
+
+    runtime = {Platform.LINUX: "linux", Platform.WINDOWS: "win32", Platform.MACOS: "darwin"}
+    monkeypatch.setattr(sys, "platform", runtime[platform])
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    path = tmp_path / "bridge.toml"
+
+    assert cli.main(["init", "--config", str(path)]) == 0
+    config = load_config(path)
+    for target in config.targets:
+        assert target.platform == platform
+        assert ("schedules" in target.components) == (platform in SCHEDULER_PLATFORMS)
+    assert cli.main(["validate", "--config", str(path)]) == 0
+    assert cli.main(["plan", "--config", str(path)]) == 0
+
+
 def test_validate_json_reports_catalog_inventory(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
