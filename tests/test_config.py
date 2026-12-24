@@ -55,6 +55,26 @@ enabled = true
     return config_path
 
 
+@pytest.mark.parametrize("source", ["README.md", "docs/architecture.md", "examples/bridge.toml"])
+def test_auto_config_examples_load_on_macos(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str) -> None:
+    """Portable examples must not enable unsupported components on auto targets."""
+
+    monkeypatch.setattr("sys.platform", "darwin")
+    (tmp_path / "home").mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+    text = (Path(__file__).parents[1] / source).read_text(encoding="utf-8")
+    if source.endswith(".md"):
+        text = text.split("## Configuration", 1)[1].split("```toml", 1)[1].split("```", 1)[0]
+    path = tmp_path / "examples" / "bridge.toml"
+    path.parent.mkdir()
+    (tmp_path / "catalog").mkdir()
+    (path.parent / "catalog").mkdir()
+    path.write_text(text, encoding="utf-8")
+
+    assert load_config(path).targets
+
+
 def test_load_config_builds_typed_immutable_model(tmp_path: Path) -> None:
     """Relative bridge paths resolve and target components inherit."""
     config_path = _write_config(tmp_path)

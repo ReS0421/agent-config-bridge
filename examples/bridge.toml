@@ -6,9 +6,10 @@ schema_version = 1
 catalog = "../catalog"
 state_dir = "../.agentbridge"
 link_mode = "auto"
-components = ["skills", "plugins", "hooks", "settings", "schedules", "instructions", "mcp"]
+# On Linux and Windows, add "schedules" to match the defaults from init.
+components = ["skills", "plugins", "hooks", "settings", "instructions", "mcp"]
 
-# This target inherits all seven bridge-level components. The same user home is
+# This target inherits the bridge-level components. The same user home is
 # used by Codex CLI and Desktop; Agent Config Bridge installs each artifact once.
 # Set config_home explicitly when a launcher injects a non-default CODEX_HOME.
 # Schedules require the cli surface: apply publishes their snapshot and register
